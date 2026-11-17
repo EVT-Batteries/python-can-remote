@@ -1,4 +1,29 @@
+"""The python-can ``remote`` interface: a CAN bus served by a can_remote server.
+
+    bus = can.Bus(interface="remote", channel="ws://bench-pc:54701/")
+
+Connection loss is reported, then repaired:
+
+* the first ``recv()`` after the connection drops (or the server falls silent
+  for ``timeout`` seconds) raises :class:`can.CanOperationError`, and ``state``
+  is :attr:`can.BusState.ERROR` until the connection is back;
+* later ``recv()`` calls reconnect, waiting 0.5 s, then 1, 2, 4 and at most
+  ``RECONNECT_MAX_DELAY`` seconds between tries; each failed try raises
+  :class:`can.CanOperationError` again;
+* ``send()`` raises :class:`can.CanOperationError` while disconnected.
+
+Periodic tasks run on the server and end when the connection drops (the server
+stops a vanished client's tasks); they are not restarted on reconnect, so
+whoever started them decides whether to do it again.
+
+The token for a server started with one comes from the ``token`` argument or
+the ``CAN_REMOTE_TOKEN`` environment variable.
+"""
+
 import logging
+import os
+import threading
+import time
 try:
     import ssl
     # Create SSL context which allows self-signed cerificates
@@ -10,33 +35,158 @@ except ImportError:
     DEFAULT_SSL_CONTEXT = None
 import can
 from .protocol import RemoteProtocolBase, RemoteError
-from .websocket import WebSocket, WebsocketClosed
+from .websocket import WebSocket, WebsocketClosed, WebsocketHandshakeError
 
 
 logger = logging.getLogger(__name__)
+
+PROTOCOLS = ["can.binary+json.v1", "can.json.v1"]
+#: Environment variable holding the server's token.
+TOKEN_ENV = "CAN_REMOTE_TOKEN"
+#: Seconds between pings to the server.
+DEFAULT_KEEPALIVE = 1.0
+#: Seconds without any frame from the server before the connection is
+#: considered lost (the server pings every second).
+DEFAULT_TIMEOUT = 5.0
+DEFAULT_CONNECT_TIMEOUT = 5.0
+RECONNECT_MIN_DELAY = 0.5
+RECONNECT_MAX_DELAY = 5.0
+
+#: What can go wrong while connecting.
+_CONNECT_ERRORS = (OSError, WebsocketHandshakeError, WebsocketClosed, RemoteError)
 
 
 class RemoteBus(can.bus.BusABC):
     """CAN bus over a network connection bridge."""
 
-    def __init__(self, channel, ssl_context=None, **config):
+    def __init__(self, channel, ssl_context=None, token=None, reconnect=True,
+                 keepalive=DEFAULT_KEEPALIVE, timeout=DEFAULT_TIMEOUT,
+                 connect_timeout=DEFAULT_CONNECT_TIMEOUT, **config):
         """
         :param str channel:
             Address of server as ws://host:port/path.
         :param ssl.SSLContext ssl_context:
             SSL context to use for secure connections.
             The default will allow self-signed cerificates.
+        :param str token:
+            The server's token; defaults to $CAN_REMOTE_TOKEN.
+        :param bool reconnect:
+            Reconnect after the connection drops (else stay disconnected).
+        :param float keepalive:
+            Seconds between pings to the server.
+        :param float timeout:
+            Seconds of silence from the server before the connection is
+            considered lost.
+        :param float connect_timeout:
+            Seconds to wait for the server when (re)connecting.
+        :param config:
+            Sent to the server as the requested bus config. The server serves
+            its own bus whatever is asked, and logs the request.
+        :raises can.CanInitializationError: when the first connection fails
         """
-        url = channel if "://" in channel else "ws://" + channel
-        if ssl_context is None:
-            ssl_context = DEFAULT_SSL_CONTEXT
-        websocket = WebSocket(url, ["can.binary+json.v1", "can.json.v1"],
-                              ssl_context=ssl_context)
-        self.remote_protocol = RemoteClientProtocol(config, websocket)
-        self.socket = websocket.socket
+        self._url = channel if "://" in channel else "ws://" + channel
+        self._ssl_context = DEFAULT_SSL_CONTEXT if ssl_context is None else ssl_context
+        self._token = token if token is not None else os.environ.get(TOKEN_ENV)
+        self._reconnect = reconnect
+        self._keepalive = keepalive
+        self._timeout = timeout
+        self._connect_timeout = connect_timeout
+        self._config = config
+        self._connected = False
+        self._retry_at = 0.0
+        self._retry_delay = RECONNECT_MIN_DELAY
+        self._stop = threading.Event()
+        try:
+            self._connect()
+        except _CONNECT_ERRORS as exc:
+            raise can.CanInitializationError(
+                "cannot connect to %s: %s" % (self._url, exc)) from exc
         self.channel_info = self.remote_protocol.channel_info
         self.channel = channel
         super().__init__(channel)
+        self._keepalive_thread = threading.Thread(
+            target=self._keepalive_loop, name="can-remote-keepalive", daemon=True)
+        self._keepalive_thread.start()
+
+    # -------------------------------------------------------------- connection
+
+    def _connect(self):
+        headers = {}
+        if self._token:
+            headers["Authorization"] = "Bearer " + self._token
+        websocket = WebSocket(self._url, PROTOCOLS, headers=headers,
+                              ssl_context=self._ssl_context,
+                              connect_timeout=self._connect_timeout)
+        try:
+            protocol = RemoteClientProtocol(self._config, websocket)
+        except Exception:
+            websocket.abort()
+            raise
+        self.remote_protocol = protocol
+        self.socket = websocket.socket
+        self._connected = True
+        self._retry_delay = RECONNECT_MIN_DELAY
+
+    def _lost(self, reason):
+        """Mark the connection lost and return the error to raise."""
+        if self._connected:
+            self._connected = False
+            self.remote_protocol._ws.abort()
+            self._retry_at = time.monotonic() + RECONNECT_MIN_DELAY
+            logger.warning("Connection to %s lost: %s", self._url, reason)
+        return can.CanOperationError(
+            "connection to %s lost: %s" % (self._url, reason))
+
+    def _try_reconnect(self, deadline):
+        """One reconnect attempt once it is due, waiting at most to deadline.
+
+        Returns without connecting when the attempt is not due by the deadline.
+
+        :raises can.CanOperationError: when the attempt fails, or reconnect is off
+        """
+        if not self._reconnect:
+            raise can.CanOperationError("not connected to %s" % self._url)
+        wait = self._retry_at - time.monotonic()
+        if deadline is not None:
+            wait = min(wait, deadline - time.monotonic())
+        if wait > 0:
+            self._stop.wait(wait)
+        if time.monotonic() < self._retry_at or self._stop.is_set():
+            return
+        try:
+            self._connect()
+        except _CONNECT_ERRORS as exc:
+            self._retry_at = time.monotonic() + self._retry_delay
+            self._retry_delay = min(self._retry_delay * 2, RECONNECT_MAX_DELAY)
+            raise can.CanOperationError(
+                "reconnect to %s failed: %s" % (self._url, exc)) from exc
+        logger.info("Reconnected to %s", self._url)
+
+    def _keepalive_loop(self):
+        """Ping the server, which drops a client it does not hear from."""
+        while not self._stop.wait(self._keepalive):
+            if self._connected:
+                try:
+                    self.remote_protocol._ws.ping()
+                except OSError:
+                    pass  # recv() notices the broken connection
+
+    @property
+    def is_connected(self):
+        """True while connected to the server."""
+        return self._connected
+
+    @property
+    def state(self):
+        """ERROR while the connection to the server is down, else ACTIVE."""
+        return can.BusState.ACTIVE if self._connected else can.BusState.ERROR
+
+    @state.setter
+    def state(self, new_state):
+        # The adapter belongs to the server; there is nothing to set here.
+        pass
+
+    # ----------------------------------------------------------------- bus API
 
     def fileno(self):
         return self.socket.fileno()
@@ -50,18 +200,52 @@ class RemoteBus(can.bus.BusABC):
             None on timeout or a Message object.
         :rtype: can.Message
         :raises can.interfaces.remote.protocol.RemoteError:
+            the server reported an error (a refused frame, a bus failure)
+        :raises can.CanOperationError:
+            the connection was lost, or a reconnect attempt failed
         """
-        event = self.remote_protocol.recv(timeout)
-        if isinstance(event, can.Message):
-            return event
-        return None
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if not self._connected:
+                self._try_reconnect(deadline)
+            if self._connected:
+                # Wake at least every keepalive to check the server is alive.
+                wait = self._keepalive
+                if deadline is not None:
+                    wait = max(0.0, min(wait, deadline - time.monotonic()))
+                try:
+                    event = self.remote_protocol.recv(wait)
+                except (WebsocketClosed, OSError) as exc:
+                    raise self._lost(exc) from exc
+                if isinstance(event, can.Message):
+                    return event
+                silent = time.monotonic() - self.remote_protocol._ws.last_rx
+                if silent > self._timeout:
+                    raise self._lost("nothing heard for %.1f s" % silent)
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+
+    def _protocol(self):
+        """The live connection's protocol, or CanOperationError."""
+        protocol = self.remote_protocol
+        if not self._connected or protocol._ws.closed:
+            raise can.CanOperationError("not connected to %s" % self._url)
+        return protocol
 
     def send(self, msg, timeout=None):
         """Transmit a message to CAN bus.
 
+        The server may still refuse it (allowlist); that comes back as a
+        RemoteError from recv().
+
         :param can.Message msg: A Message object.
+        :raises can.CanOperationError: while disconnected
         """
-        self.remote_protocol.send_msg(msg)
+        protocol = self._protocol()
+        try:
+            protocol.send_msg(msg)
+        except OSError as exc:
+            raise self._lost(exc) from exc
 
     def _send_periodic_internal(
         self,
@@ -72,6 +256,9 @@ class RemoteBus(can.bus.BusABC):
         modifier_callback = None,
     ):
         """Start sending a message at a given period on the remote bus."""
+        if modifier_callback is not None:
+            raise NotImplementedError(
+                "modifier_callback cannot run on the server; use modify_data()")
         task = CyclicSendTask(self, msgs, period, duration)
         if autostart:
             task.start()
@@ -84,17 +271,28 @@ class RemoteBus(can.bus.BusABC):
             logger.debug("%s is already shut down", self.__class__)
             return
 
-        # Give threads a chance to finish up
-        logger.debug('Closing connection to server')
-        self.remote_protocol.close()
-        while True:
+        # Stop periodic tasks while the server can still be told.
+        self.stop_all_periodic_tasks()
+        self._stop.set()
+        if self._connected:
+            logger.debug('Closing connection to server')
+            self._connected = False
             try:
-                self.remote_protocol.recv(1)
-            except WebsocketClosed:
-                break
-            except RemoteError:
+                self.remote_protocol.close()
+                # Wait (briefly) for the server's close frame.
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    try:
+                        self.remote_protocol.recv(0.2)
+                    except (WebsocketClosed, OSError):
+                        break
+                    except RemoteError:
+                        pass
+            except OSError:
                 pass
-        # Shutdown on parent side for proper state 
+            finally:
+                self.remote_protocol._ws.abort()
+        # Shutdown on parent side for proper state
         # (like _is_shutdown flag must be False when shutdown is finished)
         super().shutdown()
         logger.debug('Network connection closed')
@@ -108,7 +306,7 @@ class RemoteClientProtocol(RemoteProtocolBase):
         event = self.recv(5)
         if event is None:
             raise RemoteError("No response from server")
-        if event.get("type") != "bus_response":
+        if not isinstance(event, dict) or event.get("type") != "bus_response":
             raise RemoteError("Invalid response from server")
         self.channel_info = '%s on %s' % (
             event["payload"]["channel_info"], websocket.url)
@@ -141,6 +339,7 @@ class RemoteClientProtocol(RemoteProtocolBase):
 class CyclicSendTask(can.broadcastmanager.LimitedDurationCyclicSendTaskABC,
                      can.broadcastmanager.RestartableCyclicTaskABC,
                      can.broadcastmanager.ModifiableCyclicTaskABC):
+    """A periodic transmission run by the server's bus."""
 
     def __init__(self, bus, messages, period, duration=None):
         """
@@ -153,19 +352,26 @@ class CyclicSendTask(can.broadcastmanager.LimitedDurationCyclicSendTaskABC,
         super(CyclicSendTask, self).__init__(messages, period, duration)
 
     def start(self):
+        """Start (or restart) the task on the server.
+
+        :raises can.CanOperationError: while disconnected
+        """
+        protocol = self.bus._protocol()
         for msg in self.messages:
-            self.bus.remote_protocol.send_periodic_start(msg,
-                                                  self.period,
-                                                  self.duration)
+            protocol.send_periodic_start(msg, self.period, self.duration)
 
     def stop(self):
+        """Stop the task; a no-op while disconnected (the server has already)."""
+        if not self.bus.is_connected:
+            return
         for msg in self.messages:
-            self.bus.remote_protocol.send_periodic_stop(msg.arbitration_id)
+            try:
+                self.bus.remote_protocol.send_periodic_stop(msg.arbitration_id)
+            except OSError:
+                pass  # the connection dropped: the server stops it anyway
 
     def modify_data(self, messages):
-        self.stop()
-        super(self).modify_data(messages)
-        for msg in self.messages:
-            self.bus.remote_protocol.send_periodic_start(msg,
-                                                self.period,
-                                                self.duration)
+        """Change the data sent, without restarting the period."""
+        super().modify_data(messages)
+        # The server modifies its existing task when the ID is already running.
+        self.start()

@@ -1,16 +1,36 @@
+"""The CAN server: serves one CAN bus to any number of network clients.
+
+The bus is opened once, when the server starts, and shared:
+
+* every frame the adapter receives goes to every connected client;
+* a frame a client sends goes onto the bus and, as on a real bus, to every
+  *other* client (never back to the sender);
+* each client gets its own queue, so a slow client cannot delay the others;
+  a client that falls too far behind is disconnected rather than silently
+  losing frames.
+
+What a client may transmit is decided here, not by the client: see
+``allowed_ids`` (:class:`can_remote.idfilter.IdFilter`). With ``token`` set, a
+client must send ``Authorization: Bearer <token>`` to connect at all.
+
+Both ends ping each other; a client that has not been heard from for
+``client_timeout`` seconds is dropped, and the periodic tasks it started are
+stopped with it, so a pulled network cable stops its traffic on the bus.
+"""
+
+import hmac
 import logging
 import mimetypes
-import os.path
+import queue
 import shutil
 import threading
-try:
-    from http.server import HTTPServer, BaseHTTPRequestHandler
-    from socketserver import ThreadingMixIn
-except ImportError:
-    from BaseHTTPServer import HTTPServer, BaseHTTPRequestHandler
-    from SocketServer import ThreadingMixIn
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from socketserver import ThreadingMixIn
 
 import can
+
 from . import DEFAULT_PORT
 from .protocol import RemoteProtocolBase
 from .websocket import WebSocket, WebsocketClosed, get_accept_key
@@ -18,14 +38,128 @@ from .websocket import WebSocket, WebsocketClosed, get_accept_key
 
 logger = logging.getLogger(__name__)
 
+PROTOCOLS = ["can.binary+json.v1", "can.json.v1"]
+#: Seconds between pings to each client.
+DEFAULT_KEEPALIVE = 1.0
+#: Seconds without any frame from a client (data, ping or pong) before it is
+#: considered gone and dropped.
+DEFAULT_CLIENT_TIMEOUT = 5.0
+#: Frames buffered per client before it is disconnected as too slow.
+DEFAULT_CLIENT_QUEUE = 100000
+#: Seconds a new connection has to send its bus request.
+HANDSHAKE_TIMEOUT = 10.0
+WEB_ROOT = Path(__file__).resolve().parent / "web"
 
-def create_connection(url, config=None):
-    if config is None:
-        config = {}
-    headers = {"X-Can-Role": "server"}
-    websocket = WebSocket(url, ["can.binary+json.v1", "can.json.v1"], headers=headers)
-    protocol = RemoteServerProtocol(config, websocket)
-    protocol.run()
+
+def bus_config(config):
+    """Copy a python-can config, renaming the deprecated ``bustype`` key.
+
+    python-can 4.x deprecates ``bustype`` in favour of ``interface`` and 5.0
+    removes it; old callers and config files may still use it.
+    """
+    config = dict(config)
+    if "bustype" in config:
+        config.setdefault("interface", config["bustype"])
+        del config["bustype"]
+    return config
+
+
+def _tx_copy(msg):
+    """A copy of a transmitted frame, stamped now, for the other clients."""
+    return can.Message(
+        timestamp=time.time(),
+        arbitration_id=msg.arbitration_id,
+        is_extended_id=msg.is_extended_id,
+        is_remote_frame=msg.is_remote_frame,
+        is_error_frame=msg.is_error_frame,
+        is_fd=msg.is_fd,
+        bitrate_switch=msg.bitrate_switch,
+        error_state_indicator=msg.error_state_indicator,
+        dlc=msg.dlc,
+        data=bytes(msg.data),
+        check=False,
+    )
+
+
+class SharedBus(object):
+    """The one CAN bus a server serves, read in one thread for all clients."""
+
+    def __init__(self, bus, owns_bus=True):
+        """
+        :param can.BusABC bus: The open bus to serve.
+        :param bool owns_bus: Shut the bus down in :meth:`close`.
+        """
+        self.bus = bus
+        self.owns_bus = owns_bus
+        self.channel_info = bus.channel_info
+        self._sessions = []
+        self._sessions_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._running = True
+        self._thread = threading.Thread(
+            target=self._read_bus, name="can-remote-bus", daemon=True)
+        self._thread.start()
+
+    def attach(self, session):
+        with self._sessions_lock:
+            self._sessions.append(session)
+
+    def detach(self, session):
+        with self._sessions_lock:
+            if session in self._sessions:
+                self._sessions.remove(session)
+
+    def _fan_out(self, msg, exclude=None):
+        with self._sessions_lock:
+            sessions = list(self._sessions)
+        for session in sessions:
+            if session is not exclude:
+                session.deliver(msg)
+
+    def send(self, msg, origin=None):
+        """Transmit a client's frame and show it to the other clients.
+
+        :raises can.CanError: when the adapter refuses the frame
+        """
+        with self._send_lock:
+            self.bus.send(msg)
+        self._fan_out(_tx_copy(msg), exclude=origin)
+
+    def send_periodic(self, msg, period, duration=None, origin=None):
+        """Start a periodic transmission for a client.
+
+        Each copy sent is also shown to the other clients. The caller owns the
+        returned task and must stop it.
+        """
+        def mirror(sent):
+            self._fan_out(_tx_copy(sent), exclude=origin)
+
+        return self.bus.send_periodic(
+            msg, period, duration, store_task=False, modifier_callback=mirror)
+
+    def _read_bus(self):
+        while self._running:
+            try:
+                msg = self.bus.recv(0.5)
+            except Exception as exc:  # any driver failure must reach clients
+                if not self._running:
+                    break
+                logger.error("CAN bus read failed: %s", exc)
+                with self._sessions_lock:
+                    sessions = list(self._sessions)
+                for session in sessions:
+                    session.deliver_error("CAN bus read failed: %s" % exc)
+                time.sleep(0.5)  # do not spin on a dead adapter
+                continue
+            if msg is not None:
+                self._fan_out(msg)
+
+    def close(self):
+        self._running = False
+        self._thread.join(2.0)
+        if self.owns_bus:
+            logger.info("Disconnecting from CAN bus")
+            self.bus.shutdown()
 
 
 class RemoteServer(ThreadingMixIn, HTTPServer):
@@ -33,41 +167,82 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, host='0.0.0.0', port=DEFAULT_PORT, ssl_context=None, **config):
+    def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, ssl_context=None,
+                 bus=None, allowed_ids=None, token=None,
+                 keepalive=DEFAULT_KEEPALIVE,
+                 client_timeout=DEFAULT_CLIENT_TIMEOUT,
+                 client_queue_size=DEFAULT_CLIENT_QUEUE, **config):
         """
         :param str host:
-            Address to listen to.
+            Address to listen to. The default only accepts connections from
+            this PC; give the address of one network interface to serve a
+            network ("0.0.0.0" listens on all of them).
         :param int port:
-            Network port to listen to.
+            Network port to listen to (0 picks a free one, see server_port).
         :param ssl.SSLContext ssl_context:
             An SSL context to use for creating a secure WSS server.
-        :param channel:
-            The can interface identifier. Expected type is backend dependent.
-        :param str bustype:
-            CAN interface to use.
-        :param int bitrate:
-            Forced bitrate in bits/s.
-        :param int data_bitrate
-            Forced data_bitrate in bits/s.
-        :param int fd
-            Forced enable of fd.
+        :param can.BusABC bus:
+            An already open bus to serve; it is not shut down by the server.
+            Without it, the server opens one from ``config``.
+        :param can_remote.idfilter.IdFilter allowed_ids:
+            IDs clients may transmit; None allows every ID, an empty filter
+            none (read-only).
+        :param str token:
+            Shared secret clients must present; None accepts any client.
+        :param float keepalive:
+            Seconds between pings to each client.
+        :param float client_timeout:
+            Seconds of silence after which a client is dropped.
+        :param int client_queue_size:
+            Frames buffered per client before it is dropped as too slow.
+        :param config:
+            The python-can bus config, e.g. ``interface``, ``channel``,
+            ``bitrate``. What a client asks for is logged and ignored: all
+            clients share this one bus.
         """
         address = (host, port)
-        self.config = config
-        #: List of :class:`can.interfaces.remote.server.ClientRequestHandler`
-        #: instances
+        self.config = bus_config(config)
+        self.allowed_ids = allowed_ids
+        self.token = token
+        self.keepalive = keepalive
+        self.client_timeout = client_timeout
+        self.client_queue_size = client_queue_size
+        #: The connected :class:`ClientSession` instances.
         self.clients = []
         HTTPServer.__init__(self, address, ClientRequestHandler)
-        logger.info("Server listening on %s:%d", address[0], address[1])
+        try:
+            owns_bus = bus is None
+            if owns_bus:
+                bus = can.Bus(**self.config)
+            self.shared_bus = SharedBus(bus, owns_bus=owns_bus)
+        except Exception:
+            HTTPServer.server_close(self)
+            raise
+        self.bus = bus
+        logger.info("Serving CAN bus '%s'", bus.channel_info)
+        logger.info("Server listening on %s:%d", address[0], self.server_port)
         if ssl_context:
             self.socket = ssl_context.wrap_socket(self.socket, server_side=True)
             scheme_suffix = "s"
         else:
             scheme_suffix = ""
-        logger.info("Connect using channel 'ws%s://localhost:%d/'",
-                    scheme_suffix, self.server_port)
-        logger.info("Open browser to 'http%s://localhost:%d/'",
-                    scheme_suffix, self.server_port)
+        if allowed_ids is None:
+            logger.warning("Clients may transmit any CAN ID (no allowlist)")
+        elif len(allowed_ids) == 0:
+            logger.info("Read-only: clients may not transmit")
+        else:
+            logger.info("Clients may transmit: %s", allowed_ids)
+        if not token:
+            logger.warning("No token: any client that reaches the port connects")
+        logger.info("Connect using channel 'ws%s://%s:%d/'",
+                    scheme_suffix, host, self.server_port)
+
+    def server_close(self):
+        """Stop listening, drop every client (and its tasks), release the bus."""
+        HTTPServer.server_close(self)
+        for session in list(self.clients):
+            session.stop()
+        self.shared_bus.close()
 
 
 class ClientRequestHandler(BaseHTTPRequestHandler):
@@ -83,18 +258,40 @@ class ClientRequestHandler(BaseHTTPRequestHandler):
     log_message = logger.debug
 
     def do_GET(self):
+        # One request per connection: a WebSocket takes the socket over, and
+        # nothing else needs keep-alive.
+        self.close_connection = True
+        if not self._authorised():
+            logger.warning("Refused %s: missing or wrong token",
+                           self.address_string())
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Bearer realm="can-remote"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.headers.get("Upgrade", "").lower() == "websocket":
             self.start_websocket()
         else:
             self.send_trace_webpage()
 
+    def _authorised(self):
+        token = self.server.token
+        if not token:
+            return True
+        given = self.headers.get("Authorization", "")
+        return hmac.compare_digest(given.encode("utf-8"),
+                                   ("Bearer " + token).encode("utf-8"))
+
     def start_websocket(self):
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key:
+            self.send_error(400, "Missing Sec-WebSocket-Key")
+            return
         logger.info("Got connection from %s", self.address_string())
         self.send_response(101)
         self.send_header("Upgrade", "WebSocket")
         self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept",
-                         get_accept_key(self.headers["Sec-WebSocket-Key"]))
+        self.send_header("Sec-WebSocket-Accept", get_accept_key(key))
         protocols = self.headers.get("Sec-WebSocket-Protocol", "can.json.v1")
         protocols = [p.strip() for p in protocols.split(",")]
         protocol = "can.binary+json.v1" if "can.binary+json.v1" in protocols else "can.json.v1"
@@ -102,115 +299,250 @@ class ClientRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         websocket = WebSocket(None, protocol, sock=self.request)
-        protocol = RemoteServerProtocol(self.server.config, websocket)
-        self.server.clients.append(protocol)
-        protocol.run()
-        logger.info("Closing connection to %s", self.address_string())
-        # Remove itself from the server's list of clients
-        self.server.clients.remove(protocol)
+        server = self.server
+        try:
+            session = ClientSession(
+                server.shared_bus, websocket, name=self.address_string(),
+                allowed_ids=server.allowed_ids, keepalive=server.keepalive,
+                client_timeout=server.client_timeout,
+                queue_size=server.client_queue_size)
+        except Exception as exc:
+            logger.warning("%s: %s", self.address_string(), exc)
+            return
+        server.clients.append(session)
+        try:
+            session.run()
+        finally:
+            server.clients.remove(session)
+        logger.info("Closed connection to %s", self.address_string())
 
     def send_trace_webpage(self):
-        path = os.path.dirname(__file__) + "/web" + self.path
-        if path.endswith("/"):
-            path = path + "index.html"
+        # Serve only files inside web/: the request path is untrusted.
+        relative = self.path.split("?", 1)[0].split("#", 1)[0].lstrip("/")
+        path = (WEB_ROOT / relative).resolve()
+        if path == WEB_ROOT or self.path.endswith("/"):
+            path = path / "index.html"
+        if WEB_ROOT not in path.parents:
+            self.send_error(404)
+            return
         # Prefer compressed files
-        if os.path.exists(path + ".gz"):
-            path = path + ".gz"
-        if not os.path.exists(path):
+        gz = path.with_name(path.name + ".gz")
+        if gz.is_file():
+            path = gz
+        if not path.is_file():
             self.send_error(404)
             return
         self.send_response(200)
-        type, encoding = mimetypes.guess_type(path, strict=False)
+        type, encoding = mimetypes.guess_type(str(path), strict=False)
         if type:
             self.send_header("Content-Type", type)
         if encoding:
             self.send_header("Content-Encoding", encoding)
-        self.send_header("Content-Length", str(os.path.getsize(path)))
+        self.send_header("Content-Length", str(path.stat().st_size))
         self.end_headers()
-        with open(path, "rb") as infile:
+        with path.open("rb") as infile:
             shutil.copyfileobj(infile, self.wfile)
 
 
-class RemoteServerProtocol(RemoteProtocolBase):
+class ClientSession(RemoteProtocolBase):
+    """One connected client of a :class:`SharedBus`.
 
-    def __init__(self, config, websocket):
-        super(RemoteServerProtocol, self).__init__(websocket)
-        event = self.recv()
-        if not event or event["type"] != "bus_request":
-            print(event)
+    Two threads: :meth:`run` reads the client's events (frames to transmit,
+    periodic tasks) and watches for silence; a sender thread writes the
+    client's queue (received frames, errors) and the keepalive pings.
+    """
+
+    def __init__(self, shared_bus, websocket, name="client", allowed_ids=None,
+                 keepalive=DEFAULT_KEEPALIVE,
+                 client_timeout=DEFAULT_CLIENT_TIMEOUT,
+                 queue_size=DEFAULT_CLIENT_QUEUE):
+        super(ClientSession, self).__init__(websocket)
+        self.shared_bus = shared_bus
+        self.name = name
+        self.allowed_ids = allowed_ids
+        self.keepalive = keepalive
+        self.client_timeout = client_timeout
+        #: Frames refused by the allowlist, for diagnostics.
+        self.refused_count = 0
+        event = self.recv(HANDSHAKE_TIMEOUT)
+        if not isinstance(event, dict) or event.get("type") != "bus_request":
+            self.terminate("expected a bus_request")
             raise RemoteServerError("Client did not send a bus request")
-        new_config = {}
-        new_config.update(event["payload"]["config"])
-        logger.info("Config received: %r", new_config)
-        new_config.update(config)
-        self.config = new_config
-        try:
-            self.bus = can.interface.Bus(**new_config)
-        except Exception as exc:
-            self.terminate(exc)
-            raise
-        logger.info("Connected to bus '%s'", self.bus.channel_info)
-        self.send_bus_response(self.bus.channel_info)
+        requested = event.get("payload", {}).get("config") or {}
+        if requested:
+            logger.info("%s asked for %r; all clients share the server's bus",
+                        name, requested)
+        self.send_bus_response(shared_bus.channel_info)
         self.running = True
+        self._queue = queue.Queue(maxsize=queue_size)
+        self._overflowed = False
         self._send_tasks = {}
-        self._send_thread = threading.Thread(target=self._send_to_client)
-        self._send_thread.daemon = True
+        self._send_thread = threading.Thread(
+            target=self._send_to_client, name="can-remote-send", daemon=True)
 
     def send_bus_response(self, channel_info):
         self.send("bus_response", {"channel_info": channel_info})
 
+    # ------------------------------------------------- from the bus to client
+
+    def deliver(self, item):
+        """Queue a frame (or an error text) for this client; never blocks."""
+        if not self.running:
+            return
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            if not self._overflowed:
+                self._overflowed = True
+                logger.error("%s fell %d frames behind; disconnecting it",
+                             self.name, self._queue.maxsize)
+                self._ws.abort()
+
+    def deliver_error(self, text):
+        self.deliver(_ErrorEvent(text))
+
+    def _send_to_client(self):
+        """Write queued frames to the client, pinging it every keepalive."""
+        next_ping = time.monotonic() + self.keepalive
+        while self.running:
+            try:
+                item = self._queue.get(
+                    timeout=max(0.0, next_ping - time.monotonic()))
+            except queue.Empty:
+                item = None
+            try:
+                if time.monotonic() >= next_ping:
+                    self._ws.ping()
+                    next_ping = time.monotonic() + self.keepalive
+                if isinstance(item, _ErrorEvent):
+                    self.send("error", item.text)
+                elif item is not None:
+                    self.send_msg(item)
+            except OSError:
+                break  # the receiving side sees the closed socket
+
+    # ------------------------------------------------- from the client to bus
+
     def run(self):
+        self.shared_bus.attach(self)
         self._send_thread.start()
         try:
             self._receive_from_client()
         except Exception as exc:
-            self.terminate(exc)
+            logger.exception("%s: closing after an error", self.name)
+            try:
+                self.terminate(exc)
+            except OSError:
+                pass
         finally:
-            self.running = False
+            self.stop()
             if self._send_thread.is_alive():
                 self._send_thread.join(3)
 
-    def _send_to_client(self):
-        """Continuously read CAN messages and send to client."""
-        while self.running:
+    def stop(self):
+        """Disconnect and stop every periodic task this client started."""
+        self.running = False
+        self.shared_bus.detach(self)
+        tasks, self._send_tasks = self._send_tasks, {}
+        for task in tasks.values():
             try:
-                msg = self.bus.recv(0.5)
-            except Exception as e:
-                logger.exception(e)
-                self.send_error(e)
-            else:
-                if msg is not None:
-                    self.send_msg(msg)
-        logger.info('Disconnecting from CAN bus')
-        self.bus.shutdown()
+                task.stop()
+            except Exception as exc:
+                logger.warning("%s: stopping a periodic task: %s", self.name, exc)
+        if tasks:
+            logger.info("%s: stopped %d periodic task(s) it left running",
+                        self.name, len(tasks))
+        self._ws.abort()
 
     def _receive_from_client(self):
-        """Continuously read events from socket and send messages on CAN bus."""
+        """Read events from the client until it closes or falls silent."""
         while self.running:
             try:
-                event = self.recv()
-            except WebsocketClosed as exc:
-                logger.info("Websocket closed: %s", exc)
+                # Wake often enough to notice silence soon after the timeout.
+                event = self.recv(min(1.0, self.client_timeout / 4))
+            except (WebsocketClosed, OSError) as exc:
+                logger.info("%s: connection closed: %s", self.name, exc)
                 break
             if event is None:
+                silent = time.monotonic() - self._ws.last_rx
+                if silent > self.client_timeout:
+                    logger.warning("%s: nothing heard for %.1f s; dropping it",
+                                   self.name, silent)
+                    break
                 continue
             if isinstance(event, can.Message):
-                self.bus.send(event)
-            elif event["type"] == "periodic_start":
-                msg = can.Message(**event["payload"]["msg"])
-                arb_id = msg.arbitration_id
-                if arb_id in self._send_tasks:
-                    # Modify already existing task
-                    self._send_tasks[arb_id].modify_data(msg)
-                else:
-                    # Create new task
-                    task = self.bus.send_periodic(msg,
-                                                  event["payload"]["period"],
-                                                  event["payload"].get("duration"))
-                    self._send_tasks[arb_id] = task
-            elif event["type"] == "periodic_stop":
-                task = self._send_tasks.pop(event["payload"])
-                task.stop()
+                self._transmit(event)
+            elif event.get("type") == "periodic_start":
+                self._start_periodic(event.get("payload"))
+            elif event.get("type") == "periodic_stop":
+                task = self._send_tasks.pop(event.get("payload"), None)
+                if task is not None:
+                    task.stop()
+
+    def _may_send(self, msg):
+        if self.allowed_ids is None:
+            return True
+        if self.allowed_ids.allows(msg.arbitration_id, msg.is_extended_id):
+            return True
+        self.refused_count += 1
+        text = "refused: %s ID 0x%X is not in the server's allowlist" % (
+            "extended" if msg.is_extended_id else "standard", msg.arbitration_id)
+        logger.warning("%s: %s", self.name, text)
+        self.deliver_error(text)
+        return False
+
+    def _transmit(self, msg):
+        if not self._may_send(msg):
+            return
+        try:
+            self.shared_bus.send(msg, origin=self)
+        except can.CanError as exc:
+            logger.warning("%s: transmit failed: %s", self.name, exc)
+            self.deliver_error("transmit failed: %s" % exc)
+
+    def _start_periodic(self, payload):
+        try:
+            msg = can.Message(**payload["msg"])
+            period = float(payload["period"])
+            duration = payload.get("duration")
+        except (KeyError, TypeError, ValueError) as exc:
+            self.deliver_error("invalid periodic_start: %s" % exc)
+            return
+        if not self._may_send(msg):
+            return
+        arb_id = msg.arbitration_id
+        try:
+            if arb_id in self._send_tasks:
+                # Modify already existing task
+                self._send_tasks[arb_id].modify_data(msg)
+            else:
+                self._send_tasks[arb_id] = self.shared_bus.send_periodic(
+                    msg, period, duration, origin=self)
+        except (can.CanError, ValueError) as exc:
+            logger.warning("%s: periodic task failed: %s", self.name, exc)
+            self.deliver_error("periodic task failed: %s" % exc)
+
+
+#: Kept for code written against upstream python-can-remote.
+RemoteServerProtocol = ClientSession
+
+
+class _ErrorEvent(object):
+    __slots__ = ("text",)
+
+    def __init__(self, text):
+        self.text = text
+
+
+def create_connection(url, config=None, **session_options):
+    """Connect out to a listening client and serve it a bus (reverse mode)."""
+    shared_bus = SharedBus(can.Bus(**bus_config(config or {})))
+    try:
+        headers = {"X-Can-Role": "server"}
+        websocket = WebSocket(url, PROTOCOLS, headers=headers)
+        ClientSession(shared_bus, websocket, name=url, **session_options).run()
+    finally:
+        shared_bus.close()
 
 
 class RemoteServerError(Exception):
@@ -218,4 +550,4 @@ class RemoteServerError(Exception):
 
 
 if __name__ == "__main__":
-    RemoteServer(channel=0, bustype="virtual").serve_forever()
+    RemoteServer(channel=0, interface="virtual").serve_forever()

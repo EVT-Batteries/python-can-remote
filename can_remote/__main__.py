@@ -1,20 +1,37 @@
 #!/usr/bin/env python
-import logging
+"""python -m can_remote: serve one CAN adapter on the network.
+
+    python -m can_remote -i pcan -c PCAN_USBBUS1 -b 500000 --allow 0x200,0x201
+"""
 import argparse
+import ipaddress
+import logging
+import os
+import sys
 try:
     import ssl
 except ImportError:
     ssl = None
 import can
-from .server import RemoteServer
+from .server import RemoteServer, DEFAULT_CLIENT_TIMEOUT
+from .idfilter import IdFilter, IdFilterError
 from . import DEFAULT_PORT
 
-logging.basicConfig(format='%(asctime)-15s %(message)s', level=logging.DEBUG)
-can.set_logging_level("DEBUG")
+TOKEN_ENV = "CAN_REMOTE_TOKEN"
 
 
-def main():
-    parser = argparse.ArgumentParser("python -m can_server",
+def is_loopback(host):
+    """True when host only accepts connections from this PC."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False  # a host name: assume it is reachable from elsewhere
+
+
+def build_parser():
+    parser = argparse.ArgumentParser("python -m can_remote",
                                      description="Remote CAN server")
 
     parser.add_argument('-v', action='count', dest="verbosity",
@@ -30,7 +47,7 @@ def main():
     parser.add_argument('-i', '--interface',
                         help='''Specify the backend CAN interface to use. If left blank,
                         fall back to reading from configuration files.''',
-                        choices=can.VALID_INTERFACES)
+                        choices=sorted(can.VALID_INTERFACES))
 
     parser.add_argument('-b', '--bitrate', type=int,
                         help='''Force to use a specific bitrate.
@@ -45,12 +62,39 @@ def main():
                         This will override any requested FD setting by the clients.''')
 
     parser.add_argument('-H', '--host',
-                        help='''Host to listen to (default 0.0.0.0).''',
-                        default='0.0.0.0')
+                        help='''Address to listen on (default 127.0.0.1: this PC
+                        only). Give one interface's address to serve that
+                        network; 0.0.0.0 listens on all of them. A non-local
+                        address needs --token (or $%s) or --no-auth.''' % TOKEN_ENV,
+                        default='127.0.0.1')
 
     parser.add_argument('-p', '--port', type=int,
                         help='''TCP port to listen on (default %d).''' % DEFAULT_PORT,
                         default=DEFAULT_PORT)
+
+    auth = parser.add_argument_group("who may connect")
+    auth.add_argument('--token', help='''Shared secret clients must present
+                      (Authorization: Bearer). Prefer $%s or --token-file:
+                      a command line is visible to other users.''' % TOKEN_ENV)
+    auth.add_argument('--token-file', help='File holding the token (first line)')
+    auth.add_argument('--no-auth', action='store_true',
+                      help='Accept any client on a non-local address (not advised)')
+
+    tx = parser.add_argument_group(
+        "what clients may transmit (default: any ID)",
+        "IDs are hex with 0x: 0x200, 0x18EF00F9, 0x700-0x7FF, ext:0x100. "
+        "--allow and --allow-file combine.")
+    tx.add_argument('--allow', action='append', default=[], metavar='IDS',
+                    help='Comma-separated IDs or ranges clients may transmit')
+    tx.add_argument('--allow-file', action='append', default=[], metavar='FILE',
+                    help='File of allowed IDs, one or more per line, # comments')
+    tx.add_argument('--read-only', action='store_true',
+                    help='Clients may not transmit at all')
+
+    parser.add_argument('--client-timeout', type=float,
+                        default=DEFAULT_CLIENT_TIMEOUT,
+                        help='''Seconds without hearing from a client before it
+                        is dropped and its periodic tasks stopped (default %(default)s)''')
 
     if ssl is not None:
         parser.add_argument('-C', '--cert',
@@ -59,18 +103,59 @@ def main():
         parser.add_argument('-K', '--key',
                             help='''SSL private key in PEM format
                             (optional if provided in cert file)''')
+    return parser
 
-    results = parser.parse_args()
 
+def resolve_token(results, parser):
+    if results.token and results.token_file:
+        parser.error("give --token or --token-file, not both")
+    if results.token_file:
+        with open(results.token_file, encoding="utf-8") as f:
+            token = f.readline().strip()
+        if not token:
+            parser.error("%s is empty" % results.token_file)
+        return token
+    return results.token or os.environ.get(TOKEN_ENV) or None
+
+
+def resolve_allowlist(results, parser):
+    """None (any ID), an empty filter (read-only) or the given IDs."""
+    if results.read_only:
+        if results.allow or results.allow_file:
+            parser.error("--read-only cannot be combined with --allow/--allow-file")
+        return IdFilter()
+    if not (results.allow or results.allow_file):
+        return None
+    try:
+        allowed = IdFilter.parse(results.allow)
+        for path in results.allow_file:
+            allowed = allowed + IdFilter.from_file(path)
+    except (IdFilterError, OSError) as exc:
+        parser.error(str(exc))
+    return allowed
+
+
+def main(argv=None):
+    parser = build_parser()
+    results = parser.parse_args(argv)
+
+    logging.basicConfig(format='%(asctime)-15s %(levelname)-7s %(message)s',
+                        level=logging.DEBUG)
     verbosity = results.verbosity
     logging_level_name = ['critical', 'error', 'warning', 'info', 'debug', 'subdebug'][min(5, verbosity)]
     can.set_logging_level(logging_level_name)
+
+    token = resolve_token(results, parser)
+    if not token and not results.no_auth and not is_loopback(results.host):
+        parser.error("listening on %s without a token: set $%s, --token-file "
+                     "or --token, or pass --no-auth" % (results.host, TOKEN_ENV))
+    allowed_ids = resolve_allowlist(results, parser)
 
     config = {}
     if results.channel:
         config["channel"] = results.channel
     if results.interface:
-        config["bustype"] = results.interface
+        config["interface"] = results.interface
     if results.bitrate:
         config["bitrate"] = results.bitrate
     if results.data_bitrate:
@@ -78,21 +163,27 @@ def main():
     if results.fd:
         config["fd"] = results.fd
 
-    if results.cert and ssl is not None:
+    if ssl is not None and results.cert:
         context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         context.load_cert_chain(certfile=results.cert, keyfile=results.key)
     else:
         context = None
 
-    server = RemoteServer(results.host, results.port,
-                          ssl_context=context, **config)
+    try:
+        server = RemoteServer(results.host, results.port, ssl_context=context,
+                              allowed_ids=allowed_ids, token=token,
+                              client_timeout=results.client_timeout, **config)
+    except (OSError, can.CanError) as exc:
+        logging.error("Cannot start: %s", exc)
+        return 1
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     logging.info("Closing server")
     server.server_close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

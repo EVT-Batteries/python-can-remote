@@ -31,6 +31,9 @@ class RemoteProtocolBase(object):
             if not self._ws.wait(timeout):
                 return None
             data = self._ws.read()
+            if data is None:
+                # A ping or pong: the connection is alive, nothing to return.
+                return None
             if isinstance(data, bytearray):
                 if data[0] == BINARY_MESSAGE_TYPE:
                     timestamp, arb_id, dlc, flags = \

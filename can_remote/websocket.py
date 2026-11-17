@@ -7,6 +7,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 try:
     from http.client import HTTPConnection, HTTPSConnection
     from urllib.parse import urlparse
@@ -39,7 +40,7 @@ class WebSocket(object):
     """
 
     def __init__(self, url, protocols=None, headers=None, ssl_context=None,
-                 sock=None):
+                 sock=None, connect_timeout=None):
         """
         :param str url:
             URL to server
@@ -51,6 +52,9 @@ class WebSocket(object):
             SSL context to use for secure connections
         :param socket.socket sock:
             An already established socket by a server
+        :param float connect_timeout:
+            Seconds to wait for the TCP connection and the handshake
+            (client only; None waits as long as the OS does)
         """
         self.url = url
         self.protocol = None
@@ -60,18 +64,21 @@ class WebSocket(object):
         self.closed = False
         self._ssl = False
         self._send_lock = threading.Lock()
+        #: time.monotonic() of the last frame read from the peer, of any kind
+        #: (data, ping or pong); used for keepalive timeouts.
+        self.last_rx = time.monotonic()
         if sock is None:
-            self.connect(protocols, headers, ssl_context)
+            self.connect(protocols, headers, ssl_context, connect_timeout)
         else:
             self.protocol = protocols
 
-    def connect(self, protocols, headers=None, ssl_context=None):
+    def connect(self, protocols, headers=None, ssl_context=None, timeout=None):
         o = urlparse(self.url, scheme="ws")
         if o.scheme == "wss":
-            conn = HTTPSConnection(o.netloc, context=ssl_context)
+            conn = HTTPSConnection(o.netloc, timeout=timeout, context=ssl_context)
             self._ssl = True
         else:
-            conn = HTTPConnection(o.netloc)
+            conn = HTTPConnection(o.netloc, timeout=timeout)
         if headers is None:
             headers = {}
         rand = bytes(random.getrandbits(8) for _ in range(16))
@@ -84,16 +91,29 @@ class WebSocket(object):
         headers["Sec-WebSocket-Version"] = "13"
         if protocols:
             headers["Sec-WebSocket-Protocol"] = ",".join(protocols)
-        conn.request("GET", o.path, headers=headers)
+        # A query string (?...) is part of the request target too.
+        target = o.path or "/"
+        if o.query:
+            target += "?" + o.query
+        conn.request("GET", target, headers=headers)
         res = conn.getresponse()
         LOGGER.debug("Server response headers:\n%s", res.msg)
-        assert res.status == 101, "Unexpected response status"
-        assert res.getheader("Upgrade").lower() == "websocket"
-        assert res.getheader("Sec-WebSocket-Accept") == get_accept_key(key)
+        if res.status != 101:
+            conn.close()
+            raise WebsocketHandshakeError(
+                "server answered %d %s" % (res.status, res.reason))
+        if (res.getheader("Upgrade", "").lower() != "websocket" or
+                res.getheader("Sec-WebSocket-Accept") != get_accept_key(key)):
+            conn.close()
+            raise WebsocketHandshakeError("invalid WebSocket upgrade response")
         self.protocol = res.getheader("Sec-WebSocket-Protocol")
-        if protocols:
-            assert self.protocol in protocols, "Unsupported protocol"
+        if protocols and self.protocol not in protocols:
+            conn.close()
+            raise WebsocketHandshakeError(
+                "unsupported protocol %r" % self.protocol)
         self.socket = conn.sock
+        # Reads are preceded by select() in wait(); the socket itself blocks.
+        self.socket.settimeout(None)
 
     def _read_exactly(self, n):
         buf = bytearray(n)
@@ -125,6 +145,7 @@ class WebSocket(object):
         if mask_used:
             for i, b in enumerate(data):
                 data[i] = b ^ mask[i % 4]
+        self.last_rx = time.monotonic()
         return opcode, data
 
     def send_frame(self, opcode, data=b""):
@@ -155,10 +176,15 @@ class WebSocket(object):
                 self.socket.sendall(payload)
 
     def read(self):
-        """Read next message
+        """Read the next frame.
+
+        Reads exactly one frame, so it never blocks past the frame that
+        wait() reported. A control frame (ping, pong) is handled here and
+        returns None.
 
         :return:
-            A string or bytearray depending on if it is a binary or text message
+            A string or bytearray depending on if it is a binary or text
+            message, or None for a control frame
         """
         while True:
             opcode, data = self.read_frame()
@@ -167,8 +193,10 @@ class WebSocket(object):
             elif opcode == BINARY:
                 return data
             elif opcode == PING:
-                LOGGER.debug("PING")
                 self.send_frame(PONG, data)
+                return None
+            elif opcode == PONG:
+                return None
             elif opcode == CLOSE:
                 if not data:
                     status = 1000
@@ -179,6 +207,10 @@ class WebSocket(object):
                 self.close(status, reason)
                 self.socket.close()
                 raise WebsocketClosed(status, reason)
+
+    def ping(self):
+        """Send a ping; the peer answers with a pong (browsers do too)."""
+        self.send_frame(PING)
 
     def send(self, obj):
         """Send a message.
@@ -205,8 +237,29 @@ class WebSocket(object):
                 with self._send_lock:
                     # SSL does not support half-close connections
                     if not self._ssl:
-                        self.socket.shutdown(socket.SHUT_WR)
+                        try:
+                            self.socket.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass  # the peer is already gone
                     self.closed = True
+
+    def abort(self):
+        """Drop the connection without a closing handshake.
+
+        Unblocks a thread waiting in read(), which then raises
+        WebsocketClosed, and one blocked in send_frame(). Used when the peer
+        has stopped answering. Deliberately takes no lock: the sender may be
+        stuck in sendall() holding it, which is exactly when this is needed.
+        """
+        self.closed = True
+        try:
+            self.socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+class WebsocketHandshakeError(Exception):
+    """The server refused or broke the WebSocket upgrade (e.g. 401)."""
 
 
 class WebsocketClosed(Exception):
