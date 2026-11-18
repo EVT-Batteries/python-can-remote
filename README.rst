@@ -76,6 +76,13 @@ upstream 64c5bce:
   outside it are dropped and reported to the client as an error. IDs are hex
   with ``0x``; standard and extended IDs are kept apart (``std:``/``ext:``).
   Without any of these options every ID is allowed, as upstream.
+* **Refusals are typed**: the client raises ``can_remote.TransmitRefusedError``
+  (a ``RemoteError`` with ``arbitration_id`` and ``is_extended_id``) from
+  ``recv()`` for each refused frame, so callers can count refusals apart
+  from bus errors.
+* **Frame listeners**: ``RemoteServer(listeners=[...])`` calls each listener
+  with every frame on the bus, received or transmitted by a client
+  (``is_rx`` False), e.g. to log the whole bus to BLF.
 * **Who may connect.** The server listens on 127.0.0.1 by default. A
   non-local ``-H`` needs a token (``$CAN_REMOTE_TOKEN``, ``--token-file`` or
   ``--token``; clients send ``Authorization: Bearer``) or an explicit

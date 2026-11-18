@@ -1,5 +1,6 @@
 import logging
 import json
+import re
 import struct
 from can import CanError, Message
 
@@ -56,7 +57,7 @@ class RemoteProtocolBase(object):
             if "type" not in event:
                 raise NoTypeError("Message must contain a 'type' key")
             if event["type"] == "error":
-                raise RemoteError(event["payload"])
+                raise remote_error(event["payload"])
             if event["type"] == "message":
                 return Message(**event["payload"])
         except (NoTypeError, TypeError, KeyError) as exc:
@@ -118,7 +119,35 @@ class RemoteProtocolBase(object):
 
 
 class RemoteError(CanError):
-    pass
+    """The server reported an error (a refused frame, a bus failure...)."""
+
+
+class TransmitRefusedError(RemoteError):
+    """The server's allowlist refused a frame this client sent.
+
+    The frame never reached the bus. Raised from recv(), since the server
+    answers asynchronously.
+    """
+
+    def __init__(self, message, arbitration_id, is_extended_id):
+        super(TransmitRefusedError, self).__init__(message)
+        self.arbitration_id = arbitration_id
+        self.is_extended_id = is_extended_id
+
+
+#: The server's text for a refused frame (see server.ClientSession._may_send).
+REFUSED_TEXT = "refused: %s ID 0x%X is not in the server's allowlist"
+_REFUSED_PATTERN = re.compile(r"^refused: (standard|extended) ID 0x([0-9A-Fa-f]+)")
+
+
+def remote_error(text):
+    """The exception for an error text from the server."""
+    text = str(text)
+    match = _REFUSED_PATTERN.match(text)
+    if match:
+        return TransmitRefusedError(
+            text, int(match.group(2), 16), match.group(1) == "extended")
+    return RemoteError(text)
 
 
 class NoTypeError(ValueError):

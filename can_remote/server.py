@@ -32,7 +32,7 @@ from socketserver import ThreadingMixIn
 import can
 
 from . import DEFAULT_PORT
-from .protocol import RemoteProtocolBase
+from .protocol import REFUSED_TEXT, RemoteProtocolBase
 from .websocket import WebSocket, WebsocketClosed, get_accept_key
 
 
@@ -77,6 +77,7 @@ def _tx_copy(msg):
         error_state_indicator=msg.error_state_indicator,
         dlc=msg.dlc,
         data=bytes(msg.data),
+        is_rx=False,
         check=False,
     )
 
@@ -84,13 +85,20 @@ def _tx_copy(msg):
 class SharedBus(object):
     """The one CAN bus a server serves, read in one thread for all clients."""
 
-    def __init__(self, bus, owns_bus=True):
+    def __init__(self, bus, owns_bus=True, listeners=()):
         """
         :param can.BusABC bus: The open bus to serve.
         :param bool owns_bus: Shut the bus down in :meth:`close`.
+        :param listeners:
+            Callables given every frame: each one the adapter receives, and
+            each one a client transmits (``is_rx`` False, including every
+            periodic copy). A :class:`can.Listener` works (e.g. a BLF writer),
+            but it is called from the bus thread, so a slow one delays every
+            client; queue to disk instead (as ``evt-can-server`` does).
         """
         self.bus = bus
         self.owns_bus = owns_bus
+        self.listeners = list(listeners)
         self.channel_info = bus.channel_info
         self._sessions = []
         self._sessions_lock = threading.Lock()
@@ -109,7 +117,15 @@ class SharedBus(object):
             if session in self._sessions:
                 self._sessions.remove(session)
 
+    def _notify(self, msg):
+        for listener in self.listeners:
+            try:
+                listener(msg)
+            except Exception:
+                logger.exception("Frame listener %r failed", listener)
+
     def _fan_out(self, msg, exclude=None):
+        self._notify(msg)
         with self._sessions_lock:
             sessions = list(self._sessions)
         for session in sessions:
@@ -171,7 +187,8 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
                  bus=None, allowed_ids=None, token=None,
                  keepalive=DEFAULT_KEEPALIVE,
                  client_timeout=DEFAULT_CLIENT_TIMEOUT,
-                 client_queue_size=DEFAULT_CLIENT_QUEUE, **config):
+                 client_queue_size=DEFAULT_CLIENT_QUEUE, listeners=(),
+                 **config):
         """
         :param str host:
             Address to listen to. The default only accepts connections from
@@ -195,6 +212,8 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
             Seconds of silence after which a client is dropped.
         :param int client_queue_size:
             Frames buffered per client before it is dropped as too slow.
+        :param listeners:
+            Callables given every frame on the bus, see :class:`SharedBus`.
         :param config:
             The python-can bus config, e.g. ``interface``, ``channel``,
             ``bitrate``. What a client asks for is logged and ignored: all
@@ -214,7 +233,8 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
             owns_bus = bus is None
             if owns_bus:
                 bus = can.Bus(**self.config)
-            self.shared_bus = SharedBus(bus, owns_bus=owns_bus)
+            self.shared_bus = SharedBus(bus, owns_bus=owns_bus,
+                                        listeners=listeners)
         except Exception:
             HTTPServer.server_close(self)
             raise
@@ -485,7 +505,7 @@ class ClientSession(RemoteProtocolBase):
         if self.allowed_ids.allows(msg.arbitration_id, msg.is_extended_id):
             return True
         self.refused_count += 1
-        text = "refused: %s ID 0x%X is not in the server's allowlist" % (
+        text = REFUSED_TEXT % (
             "extended" if msg.is_extended_id else "standard", msg.arbitration_id)
         logger.warning("%s: %s", self.name, text)
         self.deliver_error(text)

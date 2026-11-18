@@ -360,3 +360,58 @@ def test_cli_rejects_bad_allowlist(capsys):
     with pytest.raises(SystemExit):
         server_main(["-i", "virtual", "-c", "x", "--allow", "200"])
     assert "0x prefix" in capsys.readouterr().err
+
+
+# ------------------------------------------------- refusals and listeners
+
+
+def test_refusal_is_a_typed_error(make_server, make_client):
+    from can_remote import TransmitRefusedError
+
+    server = make_server(allowed_ids=IdFilter.parse(["0x200"]))
+    client = make_client(server.url)
+    client.send(msg(0x18FF0001))
+    deadline = time.monotonic() + WAIT_S
+    while time.monotonic() < deadline:
+        try:
+            client.recv(0.05)
+        except TransmitRefusedError as exc:
+            assert exc.arbitration_id == 0x18FF0001
+            assert exc.is_extended_id is True
+            assert "allowlist" in str(exc)
+            break
+    else:
+        pytest.fail("no TransmitRefusedError")
+
+
+def test_other_server_errors_stay_plain(channel):
+    from can_remote import TransmitRefusedError
+    from can_remote.protocol import remote_error
+
+    error = remote_error("CAN bus read failed: adapter unplugged")
+    assert isinstance(error, RemoteError)
+    assert not isinstance(error, TransmitRefusedError)
+
+
+def test_listeners_see_both_directions(make_server, node, make_client):
+    seen = []
+    server = make_server(listeners=[seen.append])
+    client = make_client(server.url)
+    node.send(msg(0x111))
+    assert recv_all(client, 1)
+    client.send(msg(0x222))
+    assert recv_all(node, 1)
+    time.sleep(0.1)
+    assert [(m.arbitration_id, m.is_rx) for m in seen] == [
+        (0x111, True), (0x222, False)]
+
+
+def test_a_failing_listener_does_not_stop_the_bus(make_server, node, make_client):
+    def broken(_msg):
+        raise RuntimeError("disk full")
+
+    server = make_server(listeners=[broken])
+    client = make_client(server.url)
+    node.send(msg(0x111))
+    node.send(msg(0x112))
+    assert len(recv_all(client, 2)) == 2
