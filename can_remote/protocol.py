@@ -135,8 +135,12 @@ class TransmitRefusedError(RemoteError):
         self.is_extended_id = is_extended_id
 
 
-#: The server's text for a refused frame (see server.ClientSession._may_send).
+#: The server's texts for a refused frame (see server.ClientSession._may_send).
+#: Each starts with "refused: <kind> ID 0x<id>", which remote_error() types.
 REFUSED_TEXT = "refused: %s ID 0x%X is not in the server's allowlist"
+LATE_TEXT = "refused: %s ID 0x%X arrived %.3f s late (max_tx_age %.3f s)"
+LATE_UNKNOWN_TEXT = ("refused: %s ID 0x%X has no send time, and the server "
+                     "refuses late frames (max_tx_age)")
 _REFUSED_PATTERN = re.compile(r"^refused: (standard|extended) ID 0x([0-9A-Fa-f]+)")
 
 

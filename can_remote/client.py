@@ -12,14 +12,25 @@ Connection loss is reported, then repaired:
   :class:`can.CanOperationError` again;
 * ``send()`` raises :class:`can.CanOperationError` while disconnected.
 
+Nothing sent is kept for later: ``send()`` raises while disconnected, and a
+lost connection is reset, so the operating system throws away what it had not
+delivered yet. Each frame and periodic task carries its send time on this
+client's ``time.monotonic()`` clock (the bus request carries the clock's value
+at connection), so a server started with ``max_tx_age`` refuses one that
+arrives late, e.g. after a short network outage.
+
 Periodic tasks run on the server and end when the connection drops (the server
 stops a vanished client's tasks); they are not restarted on reconnect, so
 whoever started them decides whether to do it again.
+
+``can_filters`` are applied here, to what the server sends; the server sends
+every frame on its bus.
 
 The token for a server started with one comes from the ``token`` argument or
 the ``CAN_REMOTE_TOKEN`` environment variable.
 """
 
+import copy
 import logging
 import os
 import threading
@@ -81,7 +92,8 @@ class RemoteBus(can.bus.BusABC):
             Seconds to wait for the server when (re)connecting.
         :param config:
             Sent to the server as the requested bus config. The server serves
-            its own bus whatever is asked, and logs the request.
+            its own bus whatever is asked, and logs the request. Except
+            ``can_filters``, which this client applies to what it receives.
         :raises can.CanInitializationError: when the first connection fails
         """
         self._url = channel if "://" in channel else "ws://" + channel
@@ -91,11 +103,15 @@ class RemoteBus(can.bus.BusABC):
         self._keepalive = keepalive
         self._timeout = timeout
         self._connect_timeout = connect_timeout
+        can_filters = config.pop("can_filters", None)
         self._config = config
         self._connected = False
         self._retry_at = 0.0
         self._retry_delay = RECONNECT_MIN_DELAY
         self._stop = threading.Event()
+        # Guards the connection state (_connected, remote_protocol): recv()
+        # reconnects in one thread while send() may fail in another.
+        self._state_lock = threading.RLock()
         try:
             self._connect()
         except _CONNECT_ERRORS as exc:
@@ -103,7 +119,7 @@ class RemoteBus(can.bus.BusABC):
                 "cannot connect to %s: %s" % (self._url, exc)) from exc
         self.channel_info = self.remote_protocol.channel_info
         self.channel = channel
-        super().__init__(channel)
+        super().__init__(channel, can_filters=can_filters)
         self._keepalive_thread = threading.Thread(
             target=self._keepalive_loop, name="can-remote-keepalive", daemon=True)
         self._keepalive_thread.start()
@@ -122,18 +138,31 @@ class RemoteBus(can.bus.BusABC):
         except Exception:
             websocket.abort()
             raise
-        self.remote_protocol = protocol
-        self.socket = websocket.socket
-        self._connected = True
-        self._retry_delay = RECONNECT_MIN_DELAY
+        with self._state_lock:
+            if self._stop.is_set():
+                # shutdown() ran while this connection was being made (a
+                # reconnect from recv() can take connect_timeout): drop it.
+                websocket.abort()
+                return
+            self.remote_protocol = protocol
+            self.socket = websocket.socket
+            self._connected = True
+            self._retry_delay = RECONNECT_MIN_DELAY
 
-    def _lost(self, reason):
-        """Mark the connection lost and return the error to raise."""
-        if self._connected:
-            self._connected = False
-            self.remote_protocol._ws.abort()
-            self._retry_at = time.monotonic() + RECONNECT_MIN_DELAY
-            logger.warning("Connection to %s lost: %s", self._url, reason)
+    def _lost(self, reason, protocol=None):
+        """Mark the connection lost and return the error to raise.
+
+        :param protocol: the connection the failure happened on. When it is
+            no longer the current one (another thread has reconnected since),
+            the current connection is left alone.
+        """
+        with self._state_lock:
+            current = protocol is None or protocol is self.remote_protocol
+            if current and self._connected:
+                self._connected = False
+                self.remote_protocol._ws.abort()
+                self._retry_at = time.monotonic() + RECONNECT_MIN_DELAY
+                logger.warning("Connection to %s lost: %s", self._url, reason)
         return can.CanOperationError(
             "connection to %s lost: %s" % (self._url, reason))
 
@@ -145,6 +174,10 @@ class RemoteBus(can.bus.BusABC):
         :raises can.CanOperationError: when the attempt fails, or reconnect is off
         """
         if not self._reconnect:
+            # Wait out the timeout first, so a caller polling recv() in a
+            # loop (BusService) does not spin.
+            if deadline is not None:
+                self._stop.wait(max(0.0, deadline - time.monotonic()))
             raise can.CanOperationError("not connected to %s" % self._url)
         wait = self._retry_at - time.monotonic()
         if deadline is not None:
@@ -160,7 +193,8 @@ class RemoteBus(can.bus.BusABC):
             self._retry_delay = min(self._retry_delay * 2, RECONNECT_MAX_DELAY)
             raise can.CanOperationError(
                 "reconnect to %s failed: %s" % (self._url, exc)) from exc
-        logger.info("Reconnected to %s", self._url)
+        if self._connected:
+            logger.info("Reconnected to %s", self._url)
 
     def _keepalive_loop(self):
         """Ping the server, which drops a client it does not hear from."""
@@ -209,19 +243,22 @@ class RemoteBus(can.bus.BusABC):
             if not self._connected:
                 self._try_reconnect(deadline)
             if self._connected:
+                protocol = self.remote_protocol
                 # Wake at least every keepalive to check the server is alive.
                 wait = self._keepalive
                 if deadline is not None:
                     wait = max(0.0, min(wait, deadline - time.monotonic()))
                 try:
-                    event = self.remote_protocol.recv(wait)
+                    event = protocol.recv(wait)
                 except (WebsocketClosed, OSError) as exc:
-                    raise self._lost(exc) from exc
+                    raise self._lost(exc, protocol) from exc
                 if isinstance(event, can.Message):
-                    return event
-                silent = time.monotonic() - self.remote_protocol._ws.last_rx
+                    if self._matches_filters(event):
+                        return event
+                    continue
+                silent = time.monotonic() - protocol._ws.last_rx
                 if silent > self._timeout:
-                    raise self._lost("nothing heard for %.1f s" % silent)
+                    raise self._lost("nothing heard for %.1f s" % silent, protocol)
             if deadline is not None and time.monotonic() >= deadline:
                 return None
 
@@ -235,17 +272,24 @@ class RemoteBus(can.bus.BusABC):
     def send(self, msg, timeout=None):
         """Transmit a message to CAN bus.
 
-        The server may still refuse it (allowlist); that comes back as a
-        RemoteError from recv().
+        The server may still refuse it (allowlist, or it arrived later than
+        the server's ``max_tx_age``); that comes back as a
+        TransmitRefusedError from recv().
+
+        What goes over the network is a copy stamped with this client's
+        ``time.monotonic()``: the server uses it to tell a late frame; the
+        caller's ``msg`` is not changed.
 
         :param can.Message msg: A Message object.
         :raises can.CanOperationError: while disconnected
         """
         protocol = self._protocol()
+        stamped = copy.copy(msg)
+        stamped.timestamp = time.monotonic()
         try:
-            protocol.send_msg(msg)
+            protocol.send_msg(stamped)
         except OSError as exc:
-            raise self._lost(exc) from exc
+            raise self._lost(exc, protocol) from exc
 
     def _send_periodic_internal(
         self,
@@ -273,10 +317,11 @@ class RemoteBus(can.bus.BusABC):
 
         # Stop periodic tasks while the server can still be told.
         self.stop_all_periodic_tasks()
-        self._stop.set()
-        if self._connected:
+        with self._state_lock:
+            self._stop.set()
+            was_connected, self._connected = self._connected, False
+        if was_connected:
             logger.debug('Closing connection to server')
-            self._connected = False
             try:
                 self.remote_protocol.close()
                 # Wait (briefly) for the server's close frame.
@@ -312,7 +357,9 @@ class RemoteClientProtocol(RemoteProtocolBase):
             event["payload"]["channel_info"], websocket.url)
 
     def send_bus_request(self, config):
-        self.send("bus_request", {"config": config})
+        # "clock": this client's time.monotonic(), against which the server
+        # judges the send times of the frames that follow (max_tx_age).
+        self.send("bus_request", {"config": config, "clock": time.monotonic()})
 
     def send_periodic_start(self, msg: can.Message, period: float, duration: float):
         msg_payload = {
@@ -328,7 +375,8 @@ class RemoteClientProtocol(RemoteProtocolBase):
         payload = {
             "period": period,
             "duration": duration,
-            "msg": msg_payload
+            "msg": msg_payload,
+            "clock": time.monotonic(),  # send time, see send_bus_request
         }
         self.send("periodic_start", payload)
 

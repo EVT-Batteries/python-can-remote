@@ -93,6 +93,23 @@ upstream 64c5bce:
   as ``can.CanOperationError`` with ``state == BusState.ERROR``, then
   reconnects with back-off (0.5 s to 5 s). Periodic tasks are not restarted
   after a reconnect.
+* **Nothing stale.** The client never queues (``send()`` raises while
+  disconnected), and a connection given up is reset with a zero-linger close,
+  so the OS discards what it had not delivered. Each frame and periodic task
+  carries its send time on the client's monotonic clock; with ``--max-tx-age``
+  (``max_tx_age``) the server refuses one that arrives later than that, e.g.
+  after a short outage, measured against the shortest delay seen on the
+  connection, so the PCs' clocks need not agree. ``--max-lag`` (``max_lag``)
+  disconnects a client whose queue holds a frame older than that. Both are off
+  by default; a client without send times cannot transmit while
+  ``max_tx_age`` is set.
+* **No echoes.** Frames the adapter echoes back (``is_rx`` False: gs_usb,
+  virtual with ``receive_own_messages``) are not forwarded: the protocol does
+  not carry ``is_rx``, so the sender would get its own frame as received.
+* **Client details.** ``can_filters`` are applied on the client; a failure on
+  an old connection no longer drops a newer one; a reconnect that completes
+  after ``shutdown()`` is closed; ``recv(timeout)`` with ``reconnect=False``
+  waits out its timeout before raising.
 * **Fixes.** ``interface`` instead of the deprecated ``bustype`` (removed in
   python-can 5.0); ``CyclicSendTask.modify_data`` no longer raises
   ``TypeError``; the trace page no longer serves files outside ``web/``
@@ -102,7 +119,9 @@ upstream 64c5bce:
   task is reported to the client instead of closing the connection.
 * Requires python-can 4.2 or later and Python 3.9 or later.
 
-Tests: ``pip install -e .[test]`` then ``python -m pytest tests``.
+Tests: ``pip install -e .[test]`` then ``python -m pytest tests``. Inside
+battery-test-bench (whose ``can/`` folder hides python-can from pytest's root),
+run ``python -m pytest -c pyproject.toml --rootdir . tests`` from this folder.
 
 
 .. _python-can: https://python-can.readthedocs.org/en/stable/

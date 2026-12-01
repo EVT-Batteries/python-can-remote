@@ -95,6 +95,16 @@ def build_parser():
                         default=DEFAULT_CLIENT_TIMEOUT,
                         help='''Seconds without hearing from a client before it
                         is dropped and its periodic tasks stopped (default %(default)s)''')
+    parser.add_argument('--max-tx-age', type=float,
+                        help='''Refuse a client's frame that arrives more than
+                        this many seconds after the client sent it, e.g. one
+                        held back by a network outage (default: accept any).
+                        Clients without send times (upstream, the web page)
+                        cannot transmit when set.''')
+    parser.add_argument('--max-lag', type=float,
+                        help='''Disconnect a client whose oldest queued frame is
+                        older than this many seconds (default: only when its
+                        queue is full).''')
 
     if ssl is not None:
         parser.add_argument('-C', '--cert',
@@ -172,7 +182,9 @@ def main(argv=None):
     try:
         server = RemoteServer(results.host, results.port, ssl_context=context,
                               allowed_ids=allowed_ids, token=token,
-                              client_timeout=results.client_timeout, **config)
+                              client_timeout=results.client_timeout,
+                              max_tx_age=results.max_tx_age,
+                              max_lag=results.max_lag, **config)
     except (OSError, can.CanError) as exc:
         logging.error("Cannot start: %s", exc)
         return 1

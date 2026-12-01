@@ -127,7 +127,13 @@ class WebSocket(object):
         return buf
 
     def wait(self, timeout=None):
-        """Wait for data to be available on the socket."""
+        """Wait for data to be available on the socket.
+
+        :raises WebsocketClosed: when the connection was aborted (the socket
+            is closed, and select() would raise ValueError on it)
+        """
+        if self.socket.fileno() < 0:
+            raise WebsocketClosed(1006, "Connection aborted")
         return len(select.select([self.socket], [], [], timeout)[0]) > 0
 
     def read_frame(self):
@@ -250,10 +256,33 @@ class WebSocket(object):
         WebsocketClosed, and one blocked in send_frame(). Used when the peer
         has stopped answering. Deliberately takes no lock: the sender may be
         stuck in sendall() holding it, which is exactly when this is needed.
+
+        The socket is closed with a zero linger time, so the operating system
+        resets the connection and throws away whatever it still holds unsent.
+        A plain shutdown() kept retransmitting it: frames sent while a cable
+        was out reached the bus after the cable came back, even after the
+        client had given up and reconnected.
+
+        On Windows there is no shutdown() first: after one, even a zero-linger
+        close is graceful and delivers everything (measured 2026-11-30), and
+        closesocket() itself cancels other threads' blocking calls. Elsewhere
+        shutdown() is what wakes a thread blocked in recv() or sendall(); the
+        socket is released, with a reset, once they return.
         """
         self.closed = True
+        sock = self.socket
         try:
-            self.socket.shutdown(socket.SHUT_RDWR)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("ii", 1, 0))
+        except OSError:
+            pass  # already closed
+        if sys.platform != "win32":
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        try:
+            sock.close()
         except OSError:
             pass
 

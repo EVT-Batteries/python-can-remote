@@ -16,6 +16,19 @@ client must send ``Authorization: Bearer <token>`` to connect at all.
 Both ends ping each other; a client that has not been heard from for
 ``client_timeout`` seconds is dropped, and the periodic tasks it started are
 stopped with it, so a pulled network cable stops its traffic on the bus.
+
+Two optional limits keep old frames off the bus and away from clients:
+
+* ``max_tx_age``: a client's frame (or periodic task) that reaches the server
+  more than this many seconds after the client sent it is refused, like one
+  outside the allowlist. TCP delivers what was sent during a short outage
+  once the link is back, in a burst; without this, those commands would reach
+  the bus late. The client's send time is on its own monotonic clock: the
+  server compares its delay with the shortest delay seen on that connection
+  (see :class:`SendTimeCheck`), so the two PCs' clocks need not agree.
+* ``max_lag``: a client whose queue holds a frame older than this many
+  seconds is disconnected: its link is too slow for the bus, and it would
+  otherwise go on receiving older and older frames as if they were new.
 """
 
 import hmac
@@ -32,7 +45,8 @@ from socketserver import ThreadingMixIn
 import can
 
 from . import DEFAULT_PORT
-from .protocol import REFUSED_TEXT, RemoteProtocolBase
+from .protocol import (LATE_TEXT, LATE_UNKNOWN_TEXT, REFUSED_TEXT,
+                       RemoteProtocolBase)
 from .websocket import WebSocket, WebsocketClosed, get_accept_key
 
 
@@ -48,6 +62,10 @@ DEFAULT_CLIENT_TIMEOUT = 5.0
 DEFAULT_CLIENT_QUEUE = 100000
 #: Seconds a new connection has to send its bus request.
 HANDSHAKE_TIMEOUT = 10.0
+#: How fast the delay baseline of :class:`SendTimeCheck` may rise, in seconds
+#: per second (1000 ppm), so the drift between two PCs' clocks, typically
+#: tens of ppm, is never taken for a late frame.
+CLOCK_CREEP = 1e-3
 WEB_ROOT = Path(__file__).resolve().parent / "web"
 
 
@@ -80,6 +98,40 @@ def _tx_copy(msg):
         is_rx=False,
         check=False,
     )
+
+
+class SendTimeCheck(object):
+    """How late a client's frames arrive, from send times on the client's clock.
+
+    The client stamps each frame with its own ``time.monotonic()``; the server
+    sees ``now - stamp`` = clock offset + network delay. The smallest value
+    seen on the connection (starting with the bus request) stands for the
+    offset; a frame's lateness is how far its value is above it. The baseline
+    may rise by ``CLOCK_CREEP`` per second, to follow clock drift.
+    """
+
+    def __init__(self, client_clock, clock=time.monotonic):
+        self._clock = clock
+        now = clock()
+        self._base = now - client_clock
+        self._base_at = now
+
+    def lateness(self, client_time):
+        """Seconds the frame sent at ``client_time`` arrived late (0 or more)."""
+        now = self._clock()
+        delay = now - client_time
+        base = self._base + CLOCK_CREEP * (now - self._base_at)
+        if delay < base:
+            base = delay
+        self._base, self._base_at = base, now
+        return delay - base
+
+
+def _number(value):
+    """value when it is a real number (not a bool), else None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
 
 
 class SharedBus(object):
@@ -167,8 +219,16 @@ class SharedBus(object):
                     session.deliver_error("CAN bus read failed: %s" % exc)
                 time.sleep(0.5)  # do not spin on a dead adapter
                 continue
-            if msg is not None:
-                self._fan_out(msg)
+            if msg is None:
+                continue
+            if msg.is_rx is False:
+                # The adapter's echo of a frame this server sent for a client
+                # (gs_usb echoes every frame; virtual and PCAN only when asked
+                # to). send() has already shown it to the other clients and the
+                # listeners; the protocol does not carry is_rx, so forwarding
+                # the echo would hand the sender its own frame as received.
+                continue
+            self._fan_out(msg)
 
     def close(self):
         self._running = False
@@ -188,6 +248,7 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
                  keepalive=DEFAULT_KEEPALIVE,
                  client_timeout=DEFAULT_CLIENT_TIMEOUT,
                  client_queue_size=DEFAULT_CLIENT_QUEUE, listeners=(),
+                 max_tx_age=None, max_lag=None,
                  **config):
         """
         :param str host:
@@ -214,6 +275,14 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
             Frames buffered per client before it is dropped as too slow.
         :param listeners:
             Callables given every frame on the bus, see :class:`SharedBus`.
+        :param float max_tx_age:
+            Seconds; refuse a client's frame or periodic task that arrives
+            later than this after it was sent (see the module doc). None
+            (default) accepts any. A client without send times (upstream
+            python-can-remote, the web page) cannot transmit when it is set.
+        :param float max_lag:
+            Seconds; disconnect a client whose oldest queued frame is older.
+            None (default) disconnects only on ``client_queue_size``.
         :param config:
             The python-can bus config, e.g. ``interface``, ``channel``,
             ``bitrate``. What a client asks for is logged and ignored: all
@@ -226,6 +295,8 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
         self.keepalive = keepalive
         self.client_timeout = client_timeout
         self.client_queue_size = client_queue_size
+        self.max_tx_age = max_tx_age
+        self.max_lag = max_lag
         #: The connected :class:`ClientSession` instances.
         self.clients = []
         HTTPServer.__init__(self, address, ClientRequestHandler)
@@ -254,6 +325,10 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
             logger.info("Clients may transmit: %s", allowed_ids)
         if not token:
             logger.warning("No token: any client that reaches the port connects")
+        if max_tx_age is not None:
+            logger.info("Frames arriving over %.3f s late are refused", max_tx_age)
+        if max_lag is not None:
+            logger.info("Clients falling %.3f s behind are disconnected", max_lag)
         logger.info("Connect using channel 'ws%s://%s:%d/'",
                     scheme_suffix, host, self.server_port)
 
@@ -325,7 +400,8 @@ class ClientRequestHandler(BaseHTTPRequestHandler):
                 server.shared_bus, websocket, name=self.address_string(),
                 allowed_ids=server.allowed_ids, keepalive=server.keepalive,
                 client_timeout=server.client_timeout,
-                queue_size=server.client_queue_size)
+                queue_size=server.client_queue_size,
+                max_tx_age=server.max_tx_age, max_lag=server.max_lag)
         except Exception as exc:
             logger.warning("%s: %s", self.address_string(), exc)
             return
@@ -375,27 +451,42 @@ class ClientSession(RemoteProtocolBase):
     def __init__(self, shared_bus, websocket, name="client", allowed_ids=None,
                  keepalive=DEFAULT_KEEPALIVE,
                  client_timeout=DEFAULT_CLIENT_TIMEOUT,
-                 queue_size=DEFAULT_CLIENT_QUEUE):
+                 queue_size=DEFAULT_CLIENT_QUEUE, max_tx_age=None,
+                 max_lag=None):
         super(ClientSession, self).__init__(websocket)
         self.shared_bus = shared_bus
         self.name = name
         self.allowed_ids = allowed_ids
         self.keepalive = keepalive
         self.client_timeout = client_timeout
-        #: Frames refused by the allowlist, for diagnostics.
+        self.max_tx_age = max_tx_age
+        self.max_lag = max_lag
+        #: Frames refused (allowlist or late), for diagnostics.
         self.refused_count = 0
         event = self.recv(HANDSHAKE_TIMEOUT)
         if not isinstance(event, dict) or event.get("type") != "bus_request":
             self.terminate("expected a bus_request")
             raise RemoteServerError("Client did not send a bus request")
-        requested = event.get("payload", {}).get("config") or {}
+        payload = event.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        requested = payload.get("config") or {}
         if requested:
             logger.info("%s asked for %r; all clients share the server's bus",
                         name, requested)
+        client_clock = _number(payload.get("clock"))
+        #: None for a client that sends no send times (see max_tx_age).
+        self._send_times = (None if client_clock is None
+                            else SendTimeCheck(client_clock))
+        if max_tx_age is not None and self._send_times is None:
+            logger.warning("%s sends no send times: it may not transmit "
+                           "(max_tx_age is set)", name)
         self.send_bus_response(shared_bus.channel_info)
         self.running = True
         self._queue = queue.Queue(maxsize=queue_size)
         self._overflowed = False
+        # Guards _send_tasks and running against stop() from another thread
+        # (RemoteServer.server_close), so no task starts after stop().
+        self._tasks_lock = threading.Lock()
         self._send_tasks = {}
         self._send_thread = threading.Thread(
             target=self._send_to_client, name="can-remote-send", daemon=True)
@@ -410,7 +501,7 @@ class ClientSession(RemoteProtocolBase):
         if not self.running:
             return
         try:
-            self._queue.put_nowait(item)
+            self._queue.put_nowait((time.monotonic(), item))
         except queue.Full:
             if not self._overflowed:
                 self._overflowed = True
@@ -426,10 +517,17 @@ class ClientSession(RemoteProtocolBase):
         next_ping = time.monotonic() + self.keepalive
         while self.running:
             try:
-                item = self._queue.get(
+                queued_at, item = self._queue.get(
                     timeout=max(0.0, next_ping - time.monotonic()))
             except queue.Empty:
                 item = None
+            else:
+                lag = time.monotonic() - queued_at
+                if self.max_lag is not None and lag > self.max_lag:
+                    logger.error("%s fell %.3f s behind; disconnecting it",
+                                 self.name, lag)
+                    self._ws.abort()
+                    break
             try:
                 if time.monotonic() >= next_ping:
                     self._ws.ping()
@@ -461,9 +559,10 @@ class ClientSession(RemoteProtocolBase):
 
     def stop(self):
         """Disconnect and stop every periodic task this client started."""
-        self.running = False
+        with self._tasks_lock:
+            self.running = False
+            tasks, self._send_tasks = self._send_tasks, {}
         self.shared_bus.detach(self)
-        tasks, self._send_tasks = self._send_tasks, {}
         for task in tasks.values():
             try:
                 task.stop()
@@ -495,24 +594,40 @@ class ClientSession(RemoteProtocolBase):
             elif event.get("type") == "periodic_start":
                 self._start_periodic(event.get("payload"))
             elif event.get("type") == "periodic_stop":
-                task = self._send_tasks.pop(event.get("payload"), None)
+                # Never refused, late or not.
+                with self._tasks_lock:
+                    task = self._send_tasks.pop(event.get("payload"), None)
                 if task is not None:
                     task.stop()
 
-    def _may_send(self, msg):
-        if self.allowed_ids is None:
-            return True
-        if self.allowed_ids.allows(msg.arbitration_id, msg.is_extended_id):
-            return True
+    def _refuse(self, text):
         self.refused_count += 1
-        text = REFUSED_TEXT % (
-            "extended" if msg.is_extended_id else "standard", msg.arbitration_id)
         logger.warning("%s: %s", self.name, text)
         self.deliver_error(text)
         return False
 
+    def _may_send(self, msg, client_time=None):
+        """Whether the client's frame may go on the bus: the allowlist, then,
+        with max_tx_age, its lateness (client_time: its send time)."""
+        kind = "extended" if msg.is_extended_id else "standard"
+        if (self.allowed_ids is not None and
+                not self.allowed_ids.allows(msg.arbitration_id,
+                                            msg.is_extended_id)):
+            return self._refuse(REFUSED_TEXT % (kind, msg.arbitration_id))
+        if self.max_tx_age is None:
+            return True
+        if self._send_times is None or client_time is None:
+            return self._refuse(LATE_UNKNOWN_TEXT % (kind, msg.arbitration_id))
+        late = self._send_times.lateness(client_time)
+        if late > self.max_tx_age:
+            return self._refuse(LATE_TEXT % (
+                kind, msg.arbitration_id, late, self.max_tx_age))
+        return True
+
     def _transmit(self, msg):
-        if not self._may_send(msg):
+        # The client's send time travels in the frame's timestamp field;
+        # bus.send() ignores it and the copies for others are stamped anew.
+        if not self._may_send(msg, _number(msg.timestamp)):
             return
         try:
             self.shared_bus.send(msg, origin=self)
@@ -528,19 +643,22 @@ class ClientSession(RemoteProtocolBase):
         except (KeyError, TypeError, ValueError) as exc:
             self.deliver_error("invalid periodic_start: %s" % exc)
             return
-        if not self._may_send(msg):
+        if not self._may_send(msg, _number(payload.get("clock"))):
             return
         arb_id = msg.arbitration_id
-        try:
-            if arb_id in self._send_tasks:
-                # Modify already existing task
-                self._send_tasks[arb_id].modify_data(msg)
-            else:
-                self._send_tasks[arb_id] = self.shared_bus.send_periodic(
-                    msg, period, duration, origin=self)
-        except (can.CanError, ValueError) as exc:
-            logger.warning("%s: periodic task failed: %s", self.name, exc)
-            self.deliver_error("periodic task failed: %s" % exc)
+        with self._tasks_lock:
+            if not self.running:
+                return  # stop() has run: start nothing it cannot stop
+            try:
+                if arb_id in self._send_tasks:
+                    # Modify already existing task
+                    self._send_tasks[arb_id].modify_data(msg)
+                else:
+                    self._send_tasks[arb_id] = self.shared_bus.send_periodic(
+                        msg, period, duration, origin=self)
+            except (can.CanError, ValueError) as exc:
+                logger.warning("%s: periodic task failed: %s", self.name, exc)
+                self.deliver_error("periodic task failed: %s" % exc)
 
 
 #: Kept for code written against upstream python-can-remote.
