@@ -29,6 +29,11 @@ Two optional limits keep old frames off the bus and away from clients:
 * ``max_lag``: a client whose queue holds a frame older than this many
   seconds is disconnected: its link is too slow for the bus, and it would
   otherwise go on receiving older and older frames as if they were new.
+
+A client may also arm *safety callbacks* (EVT, :mod:`can_remote.safety`):
+watchdogs on its link and on the CAN adapter, each with a frame sequence the
+server sends itself when it fires. With ``require_safety``, a client may not
+transmit until it has armed them.
 """
 
 import hmac
@@ -47,6 +52,7 @@ import can
 from . import DEFAULT_PORT
 from .protocol import (LATE_TEXT, LATE_UNKNOWN_TEXT, REFUSED_TEXT,
                        RemoteProtocolBase)
+from .safety import UNARMED_TEXT, SafetyWatch
 from .websocket import WebSocket, WebsocketClosed, get_accept_key
 
 
@@ -152,6 +158,9 @@ class SharedBus(object):
         self.owns_bus = owns_bus
         self.listeners = list(listeners)
         self.channel_info = bus.channel_info
+        #: time.monotonic() of the last frame the adapter received (the CAN
+        #: watchdog of the safety callbacks); the start counts as one.
+        self.last_rx = time.monotonic()
         self._sessions = []
         self._sessions_lock = threading.Lock()
         self._send_lock = threading.Lock()
@@ -222,13 +231,23 @@ class SharedBus(object):
             if msg is None:
                 continue
             if msg.is_rx is False:
+                # (Not a received frame either: last_rx stays.)
                 # The adapter's echo of a frame this server sent for a client
                 # (gs_usb echoes every frame; virtual and PCAN only when asked
                 # to). send() has already shown it to the other clients and the
                 # listeners; the protocol does not carry is_rx, so forwarding
                 # the echo would hand the sender its own frame as received.
                 continue
+            if not msg.is_error_frame:
+                self.last_rx = time.monotonic()
             self._fan_out(msg)
+
+    def deliver_error(self, text):
+        """Send an error text to every client."""
+        with self._sessions_lock:
+            sessions = list(self._sessions)
+        for session in sessions:
+            session.deliver_error(text)
 
     def close(self):
         self._running = False
@@ -248,7 +267,7 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
                  keepalive=DEFAULT_KEEPALIVE,
                  client_timeout=DEFAULT_CLIENT_TIMEOUT,
                  client_queue_size=DEFAULT_CLIENT_QUEUE, listeners=(),
-                 max_tx_age=None, max_lag=None,
+                 max_tx_age=None, max_lag=None, require_safety=False,
                  **config):
         """
         :param str host:
@@ -283,6 +302,9 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
         :param float max_lag:
             Seconds; disconnect a client whose oldest queued frame is older.
             None (default) disconnects only on ``client_queue_size``.
+        :param bool require_safety:
+            Refuse every frame and periodic task from a client that has not
+            armed safety callbacks (:mod:`can_remote.safety`).
         :param config:
             The python-can bus config, e.g. ``interface``, ``channel``,
             ``bitrate``. What a client asks for is logged and ignored: all
@@ -297,6 +319,7 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
         self.client_queue_size = client_queue_size
         self.max_tx_age = max_tx_age
         self.max_lag = max_lag
+        self.require_safety = require_safety
         #: The connected :class:`ClientSession` instances.
         self.clients = []
         HTTPServer.__init__(self, address, ClientRequestHandler)
@@ -310,6 +333,9 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
             HTTPServer.server_close(self)
             raise
         self.bus = bus
+        #: The safety callbacks a client armed (:class:`SafetyWatch`).
+        self.safety = SafetyWatch(self.shared_bus, allowed_ids=allowed_ids,
+                                  keepalive=keepalive)
         logger.info("Serving CAN bus '%s'", bus.channel_info)
         logger.info("Server listening on %s:%d", address[0], self.server_port)
         if ssl_context:
@@ -329,14 +355,18 @@ class RemoteServer(ThreadingMixIn, HTTPServer):
             logger.info("Frames arriving over %.3f s late are refused", max_tx_age)
         if max_lag is not None:
             logger.info("Clients falling %.3f s behind are disconnected", max_lag)
+        if require_safety:
+            logger.info("Clients must arm safety callbacks before transmitting")
         logger.info("Connect using channel 'ws%s://%s:%d/'",
                     scheme_suffix, host, self.server_port)
 
     def server_close(self):
-        """Stop listening, drop every client (and its tasks), release the bus."""
+        """Stop listening, drop every client (and its tasks), stop the safety
+        callbacks (and a running sequence), release the bus."""
         HTTPServer.server_close(self)
         for session in list(self.clients):
             session.stop()
+        self.safety.close()
         self.shared_bus.close()
 
 
@@ -401,7 +431,8 @@ class ClientRequestHandler(BaseHTTPRequestHandler):
                 allowed_ids=server.allowed_ids, keepalive=server.keepalive,
                 client_timeout=server.client_timeout,
                 queue_size=server.client_queue_size,
-                max_tx_age=server.max_tx_age, max_lag=server.max_lag)
+                max_tx_age=server.max_tx_age, max_lag=server.max_lag,
+                safety=server.safety, require_safety=server.require_safety)
         except Exception as exc:
             logger.warning("%s: %s", self.address_string(), exc)
             return
@@ -452,7 +483,7 @@ class ClientSession(RemoteProtocolBase):
                  keepalive=DEFAULT_KEEPALIVE,
                  client_timeout=DEFAULT_CLIENT_TIMEOUT,
                  queue_size=DEFAULT_CLIENT_QUEUE, max_tx_age=None,
-                 max_lag=None):
+                 max_lag=None, safety=None, require_safety=False):
         super(ClientSession, self).__init__(websocket)
         self.shared_bus = shared_bus
         self.name = name
@@ -461,6 +492,10 @@ class ClientSession(RemoteProtocolBase):
         self.client_timeout = client_timeout
         self.max_tx_age = max_tx_age
         self.max_lag = max_lag
+        #: The server's SafetyWatch (None: no safety callbacks, e.g. reverse
+        #: mode), and whether a frame needs them armed by this client.
+        self.safety = safety
+        self.require_safety = require_safety
         #: Frames refused (allowlist or late), for diagnostics.
         self.refused_count = 0
         event = self.recv(HANDSHAKE_TIMEOUT)
@@ -561,8 +596,15 @@ class ClientSession(RemoteProtocolBase):
         """Disconnect and stop every periodic task this client started."""
         with self._tasks_lock:
             self.running = False
-            tasks, self._send_tasks = self._send_tasks, {}
         self.shared_bus.detach(self)
+        self.stop_tasks()
+        self._ws.abort()
+
+    def stop_tasks(self):
+        """Stop every periodic task this client started (the safety callbacks
+        do when a watchdog fires, so nothing fights the sequence)."""
+        with self._tasks_lock:
+            tasks, self._send_tasks = self._send_tasks, {}
         for task in tasks.values():
             try:
                 task.stop()
@@ -571,6 +613,9 @@ class ClientSession(RemoteProtocolBase):
         if tasks:
             logger.info("%s: stopped %d periodic task(s) it left running",
                         self.name, len(tasks))
+
+    def abort(self):
+        """Drop the connection at once (a reset); run() then stops the rest."""
         self._ws.abort()
 
     def _receive_from_client(self):
@@ -599,6 +644,20 @@ class ClientSession(RemoteProtocolBase):
                     task = self._send_tasks.pop(event.get("payload"), None)
                 if task is not None:
                     task.stop()
+            elif event.get("type") == "safety_arm":
+                self._safety_reply(lambda: self.safety.arm(
+                    self, event.get("payload")))
+            elif event.get("type") == "safety_disarm":
+                self._safety_reply(lambda: self.safety.disarm(self))
+
+    def _safety_reply(self, action):
+        """Run a safety request and answer with the status (safety_status)."""
+        if self.safety is None:
+            status = {"armed": False, "fired": None, "watchdogs": {},
+                      "reason": "refused: this server has no safety callbacks"}
+        else:
+            status = action()
+        self.send("safety_status", status)
 
     def _refuse(self, text):
         self.refused_count += 1
@@ -614,6 +673,12 @@ class ClientSession(RemoteProtocolBase):
                 not self.allowed_ids.allows(msg.arbitration_id,
                                             msg.is_extended_id)):
             return self._refuse(REFUSED_TEXT % (kind, msg.arbitration_id))
+        if self.safety is not None:
+            if self.require_safety and not self.safety.owns(self):
+                return self._refuse(UNARMED_TEXT % (kind, msg.arbitration_id))
+            blocked = self.safety.blocks(msg)
+            if blocked is not None:
+                return self._refuse(blocked)
         if self.max_tx_age is None:
             return True
         if self._send_times is None or client_time is None:

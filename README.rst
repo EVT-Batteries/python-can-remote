@@ -106,6 +106,28 @@ upstream 64c5bce:
 * **No echoes.** Frames the adapter echoes back (``is_rx`` False: gs_usb,
   virtual with ``receive_own_messages``) are not forwarded: the protocol does
   not carry ``is_rx``, so the sender would get its own frame as received.
+* **Safety callbacks** (``can_remote.safety``). A client can arm, when it
+  connects, a watchdog on its link (nothing heard from it for a timeout of at
+  least two keepalive periods) and one on the CAN adapter (nothing received
+  for a timeout), each with a sequence of frames the server then sends itself,
+  e.g. a "contactors open" request at its usual period::
+
+      from can_remote.safety import SafetyConfig, SafetyStep, Watchdog
+      request_0 = can.Message(arbitration_id=0x308F380, data=bytes(8))
+      bus = can.Bus(interface="remote", channel="ws://bench:54701/",
+                    safety=SafetyConfig(link=Watchdog(2.0, [
+                        SafetyStep(request_0, period=0.1)])))
+
+  When one fires, the server stops the owner's periodic tasks, sends the
+  sequence (a step may have a ``delay``, a ``duration``, or no period: once),
+  refuses the sequence's IDs from every client, tells every client (an error
+  starting ``safety:``) and, for the link, drops the owner's connection. The
+  sequence runs until a client arms again (the client does at every
+  reconnect: it takes over) or the owner disarms (``shutdown()`` does). One
+  client owns the callbacks at a time; every frame of a sequence must pass the
+  allowlist when armed, and a refused arming fails the connection.
+  ``--require-safety`` (``require_safety``) refuses frames from a client that
+  has not armed them.
 * **Client details.** ``can_filters`` are applied on the client; a failure on
   an old connection no longer drops a newer one; a reconnect that completes
   after ``shutdown()`` is closed; ``recv(timeout)`` with ``reconnect=False``

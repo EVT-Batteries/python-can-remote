@@ -105,6 +105,9 @@ def build_parser():
                         help='''Disconnect a client whose oldest queued frame is
                         older than this many seconds (default: only when its
                         queue is full).''')
+    parser.add_argument('--require-safety', action='store_true',
+                        help='''Refuse frames from a client that has not armed
+                        safety callbacks (can_remote.safety).''')
 
     if ssl is not None:
         parser.add_argument('-C', '--cert',
@@ -184,7 +187,8 @@ def main(argv=None):
                               allowed_ids=allowed_ids, token=token,
                               client_timeout=results.client_timeout,
                               max_tx_age=results.max_tx_age,
-                              max_lag=results.max_lag, **config)
+                              max_lag=results.max_lag,
+                              require_safety=results.require_safety, **config)
     except (OSError, can.CanError) as exc:
         logging.error("Cannot start: %s", exc)
         return 1

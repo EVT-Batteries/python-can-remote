@@ -28,6 +28,14 @@ every frame on its bus.
 
 The token for a server started with one comes from the ``token`` argument or
 the ``CAN_REMOTE_TOKEN`` environment variable.
+
+``safety`` (a :class:`can_remote.safety.SafetyConfig`, EVT) arms safety
+callbacks on the server at every connection, before the bus is used: watchdogs
+on this link and on the server's adapter, each with a frame sequence the server
+sends itself when it fires. A refused arming fails the connection, so the bus
+never runs without them; a reconnect arms them again, which stops a sequence
+the server is sending (this client takes over). ``shutdown()`` disarms them
+first: a deliberate close is not a lost link.
 """
 
 import copy
@@ -72,7 +80,8 @@ class RemoteBus(can.bus.BusABC):
 
     def __init__(self, channel, ssl_context=None, token=None, reconnect=True,
                  keepalive=DEFAULT_KEEPALIVE, timeout=DEFAULT_TIMEOUT,
-                 connect_timeout=DEFAULT_CONNECT_TIMEOUT, **config):
+                 connect_timeout=DEFAULT_CONNECT_TIMEOUT, safety=None,
+                 **config):
         """
         :param str channel:
             Address of server as ws://host:port/path.
@@ -90,6 +99,9 @@ class RemoteBus(can.bus.BusABC):
             considered lost.
         :param float connect_timeout:
             Seconds to wait for the server when (re)connecting.
+        :param can_remote.safety.SafetyConfig safety:
+            Safety callbacks to arm at every connection (see the module doc);
+            None arms none.
         :param config:
             Sent to the server as the requested bus config. The server serves
             its own bus whatever is asked, and logs the request. Except
@@ -105,6 +117,10 @@ class RemoteBus(can.bus.BusABC):
         self._connect_timeout = connect_timeout
         can_filters = config.pop("can_filters", None)
         self._config = config
+        self._safety = safety
+        #: The server's last answer about the safety callbacks (``armed``,
+        #: ``fired``, ``watchdogs``, ``reason``), or None without them.
+        self.safety_status = None
         self._connected = False
         self._retry_at = 0.0
         self._retry_delay = RECONNECT_MIN_DELAY
@@ -135,6 +151,9 @@ class RemoteBus(can.bus.BusABC):
                               connect_timeout=self._connect_timeout)
         try:
             protocol = RemoteClientProtocol(self._config, websocket)
+            if self._safety is not None:
+                self.safety_status = protocol.arm_safety(
+                    self._safety, self._connect_timeout)
         except Exception:
             websocket.abort()
             raise
@@ -256,6 +275,9 @@ class RemoteBus(can.bus.BusABC):
                     if self._matches_filters(event):
                         return event
                     continue
+                if isinstance(event, dict) and event.get("type") == "safety_status":
+                    self.safety_status = event.get("payload")
+                    continue
                 silent = time.monotonic() - protocol._ws.last_rx
                 if silent > self._timeout:
                     raise self._lost("nothing heard for %.1f s" % silent, protocol)
@@ -308,8 +330,21 @@ class RemoteBus(can.bus.BusABC):
             task.start()
         return task
 
+    def safety_disarm(self):
+        """Disarm the safety callbacks: this client stops being watched, and a
+        sequence the server is sending stops. Answered by a ``safety_status``
+        that a later recv() stores in ``safety_status``.
+
+        :raises can.CanOperationError: while disconnected
+        """
+        protocol = self._protocol()
+        try:
+            protocol.send("safety_disarm", None)
+        except OSError as exc:
+            raise self._lost(exc, protocol) from exc
+
     def shutdown(self):
-        """Close socket connection."""
+        """Close socket connection (disarming the safety callbacks first)."""
 
         if self._is_shutdown:
             logger.debug("%s is already shut down", self.__class__)
@@ -317,6 +352,11 @@ class RemoteBus(can.bus.BusABC):
 
         # Stop periodic tasks while the server can still be told.
         self.stop_all_periodic_tasks()
+        if self._safety is not None and self._connected:
+            try:
+                self.safety_disarm()
+            except can.CanOperationError:
+                pass  # the link is gone: the server's watchdog decides
         with self._state_lock:
             self._stop.set()
             was_connected, self._connected = self._connected, False
@@ -382,6 +422,29 @@ class RemoteClientProtocol(RemoteProtocolBase):
 
     def send_periodic_stop(self, arbitration_id):
         self.send("periodic_stop", arbitration_id)
+
+    def arm_safety(self, config, timeout):
+        """Arm safety callbacks and wait for the server's answer.
+
+        Frames the server forwards meanwhile are dropped: the bus is not in
+        use until this returns.
+
+        :return: the server's ``safety_status`` payload
+        :raises RemoteError: when the server refuses them or does not answer
+        """
+        self.send("safety_arm", config.to_payload())
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RemoteError("no answer to safety_arm from the server")
+            event = self.recv(remaining)
+            if isinstance(event, dict) and event.get("type") == "safety_status":
+                status = event.get("payload") or {}
+                if not status.get("armed"):
+                    raise RemoteError("safety callbacks %s" % (
+                        status.get("reason") or "refused"))
+                return status
 
 
 class CyclicSendTask(can.broadcastmanager.LimitedDurationCyclicSendTaskABC,
